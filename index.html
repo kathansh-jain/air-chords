@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Air Chords — Draw a chord in the air</title>
+  <meta name="description" content="Draw a chord in the air. Play it with one finger. Hand-tracked and mouse/touch chord ribbons processed locally in your browser. Built by Kathansh Jain." />
+  <meta name="author" content="Kathansh Jain" />
+  <meta name="theme-color" content="#050b18" />
+
+  <!-- Share preview metadata (GitHub Pages compatible relative paths) -->
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Air Chords" />
+  <meta property="og:description" content="Draw a chord in the air. Play it with one finger. Built by Kathansh Jain." />
+  <meta property="og:image" content="./assets/og-preview.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Air Chords" />
+  <meta name="twitter:description" content="Draw a chord in the air. Play it with one finger. Built by Kathansh Jain." />
+  <meta name="twitter:image" content="./assets/og-preview.jpg" />
+
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app" id="appShell">
+    <main class="stage" id="stage">
+      <!-- Ambient midnight-blue backdrop visible in welcome and mouse/touch modes -->
+      <div class="stage-backdrop" aria-hidden="true"></div>
+
+      <!-- Mirrored local webcam video (hidden in mouse/touch mode) -->
+      <video id="webcam" class="is-hidden" autoplay playsinline muted></video>
+
+      <!-- Interactive Canvas overlay for ribbons, ripples, sparks, and gold fingertip dots -->
+      <canvas id="overlay"></canvas>
+
+      <!-- Small floating toolbar shown only once playing -->
+      <header class="floating-toolbar hidden" id="toolbar" aria-label="Air Chords controls">
+        <div class="toolbar-brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-title">Air Chords</span>
+        </div>
+        <button id="undoBtn" class="tbtn hidden" type="button" disabled title="Undo last ribbon">Undo</button>
+        <button id="clearBtn" class="tbtn hidden" type="button" disabled title="Clear all ribbons">Clear All</button>
+
+        <!-- Free Notes octave & Exact Note controls (visible only in Free Notes) -->
+        <div class="octave-control hidden" id="octaveControl" role="group" aria-label="Free Notes octave range">
+          <button id="octDownBtn" class="oct-btn" type="button" aria-label="Octave down" title="Shift new notes down 12 semitones">−</button>
+          <span class="oct-range" id="octRangeLabel">C4–C5</span>
+          <button id="octUpBtn" class="oct-btn" type="button" aria-label="Octave up" title="Shift new notes up 12 semitones">+</button>
+        </div>
+        <button id="exactNoteBtn" class="tbtn hidden" type="button" aria-pressed="false" title="Pick one exact note and octave">Exact Note</button>
+
+        <button id="settingsBtn" class="tbtn" type="button" aria-expanded="false" aria-controls="settingsDrawer">Settings</button>
+        <button id="helpBtn" class="tbtn tbtn-help" type="button" aria-expanded="false" aria-controls="helpPanel" title="Show tip for this mode">?</button>
+        <button id="fullscreenBtn" class="tbtn" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
+      </header>
+
+      <!-- Compact Exact Note popover bar shown on stage in Free Notes when Exact Note is on -->
+      <div class="exact-note-bar hidden" id="exactNoteBar" role="group" aria-label="Exact single note selector">
+        <span class="exact-badge-text" id="exactStageLabel">Exact Note: E6</span>
+        <select id="exactRootSelect" class="exact-select" aria-label="Note name"></select>
+        <select id="exactOctaveSelect" class="exact-select" aria-label="Note octave">
+          <option value="2">2</option>
+          <option value="3">3</option>
+          <option value="4">4</option>
+          <option value="5">5</option>
+          <option value="6" selected>6</option>
+          <option value="7">7</option>
+        </select>
+        <button id="exactAuditionBtn" class="mini-play-btn" type="button">Play</button>
+        <button id="exactUseLengthBtn" class="exact-reset-btn" type="button" title="Switch back to length-based pitch">Length mode</button>
+      </div>
+
+      <!-- Subtle bottom strip showing Bank A/B switch (Jam), Draw/Pluck (free-draw), and last 4 chords -->
+      <div class="bottom-hud hidden" id="bottomHud">
+        <div class="bank-switch-row hidden" id="jamBankHud" role="group" aria-label="Six-String Jam bank">
+          <span class="bank-hud-label">Bank</span>
+          <button id="bankABtn" class="bank-hud-btn is-active" type="button" aria-pressed="true">A</button>
+          <button id="bankBBtn" class="bank-hud-btn" type="button" aria-pressed="false">B</button>
+          <span class="bank-swipe-status" id="bankSwipeStatus" aria-live="polite">Swipe →</span>
+        </div>
+
+        <div class="pointer-mode-toggle hidden" id="pointerModeToggle" role="group" aria-label="Mouse or touch action">
+          <button id="modeDrawBtn" class="mode-chip is-active" type="button" aria-pressed="true">Draw</button>
+          <button id="modePluckBtn" class="mode-chip" type="button" aria-pressed="false">Pluck</button>
+        </div>
+
+        <div class="recent-strip" id="recentStrip" aria-live="polite" aria-label="Last four chords played">
+          <span class="recent-label">Recent</span>
+          <div class="recent-items" id="recentItems">
+            <span class="recent-empty">· · · ·</span>
+          </div>
+        </div>
+
+        <p class="pointer-hint hidden" id="pointerHint">Drag to draw a ribbon — stretch slightly for 4 chords</p>
+        <p class="resize-tip hidden" id="resizeTip">Pinch an end to resize</p>
+      </div>
+
+      <!-- Discreet exit pill for Performance Mode (fades in on hover; P or Esc also exits) -->
+      <button id="exitPerfBtn" class="exit-perf-btn hidden" type="button" title="Exit Performance Mode (P)">
+        Exit Performance
+      </button>
+
+      <!-- Lightweight first-play status & next-step cue (auto-dismisses after first pluck) -->
+      <div class="first-play-coach hidden" id="firstPlayCoach" role="status" aria-live="polite">
+        <span class="coach-dot" id="coachDot" aria-hidden="true"></span>
+        <span class="coach-text" id="coachText">Starting camera…</span>
+      </div>
+
+      <!-- Compact corner visual help card (out of center view, hidden in Performance Mode) -->
+      <aside class="help-panel hidden" id="helpPanel" aria-label="Mode tip">
+        <div class="help-header">
+          <div class="help-tabs" role="tablist" aria-label="Help topics">
+            <button class="help-tab is-active" data-help-tab="jam" type="button" role="tab" aria-selected="true">Jam</button>
+            <button class="help-tab" data-help-tab="free" type="button" role="tab" aria-selected="false">Free Draw</button>
+            <button class="help-tab" data-help-tab="pointer" type="button" role="tab" aria-selected="false">Mouse/Touch</button>
+          </div>
+          <button id="closeHelpBtn" class="help-close" type="button" aria-label="Dismiss tip">×</button>
+        </div>
+
+        <!-- Tip 1: Six-String Jam (open hand + animated right arrow + A/B fallback) -->
+        <div class="help-content" id="helpTabJam">
+          <div class="help-visual">
+            <svg viewBox="0 0 220 82" width="100%" height="76" fill="none" aria-hidden="true">
+              <line x1="20" y1="26" x2="200" y2="26" stroke="rgba(56,189,248,0.22)" stroke-width="3" stroke-linecap="round" />
+              <line x1="20" y1="42" x2="200" y2="42" stroke="rgba(251,113,133,0.22)" stroke-width="3" stroke-linecap="round" />
+              <line x1="20" y1="58" x2="200" y2="58" stroke="rgba(52,211,153,0.22)" stroke-width="3" stroke-linecap="round" />
+              <!-- Animated right arrow -->
+              <g class="anim-right-arrow">
+                <line x1="112" y1="41" x2="178" y2="41" stroke="#fbbf24" stroke-width="3" stroke-linecap="round" />
+                <polyline points="167,31 180,41 167,51" stroke="#fbbf24" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+              </g>
+              <!-- Open hand gliding rightward -->
+              <g class="anim-open-hand">
+                <rect x="64" y="39" width="26" height="24" rx="9" fill="rgba(248,250,252,0.16)" stroke="#f8fafc" stroke-width="1.8" />
+                <!-- 4 extended fingers + thumb -->
+                <rect x="66" y="18" width="5" height="22" rx="2.5" fill="rgba(56,189,248,0.35)" stroke="#38bdf8" stroke-width="1.2" />
+                <rect x="73" y="13" width="5" height="27" rx="2.5" fill="rgba(167,139,250,0.35)" stroke="#a78bfa" stroke-width="1.2" />
+                <rect x="80" y="17" width="5" height="23" rx="2.5" fill="rgba(251,113,133,0.35)" stroke="#fb7185" stroke-width="1.2" />
+                <rect x="86.5" y="23" width="4.5" height="17" rx="2.2" fill="rgba(52,211,153,0.35)" stroke="#34d399" stroke-width="1.2" />
+                <path d="M64 47 L53 38" stroke="#fbbf24" stroke-width="4.5" stroke-linecap="round" />
+                <!-- Colored fingertip dots -->
+                <circle cx="53" cy="38" r="2.6" fill="#fde047" />
+                <circle cx="68.5" cy="18" r="2.4" fill="#7dd3fc" />
+                <circle cx="75.5" cy="13" r="2.4" fill="#c4b5fd" />
+                <circle cx="82.5" cy="17" r="2.4" fill="#fda4af" />
+                <circle cx="88.7" cy="23" r="2.2" fill="#6ee7b7" />
+              </g>
+            </svg>
+          </div>
+          <p class="help-title">Swipe right to switch banks</p>
+          <p class="help-copy">Move one open hand a short distance to your right to switch <strong>A → B → A</strong> without playing chords.</p>
+          <div class="help-alt-row">
+            <span>Or tap:</span>
+            <button id="helpBankABtn" class="bank-hud-btn is-active" type="button">A</button>
+            <button id="helpBankBBtn" class="bank-hud-btn" type="button">B</button>
+          </div>
+        </div>
+
+        <!-- Tip 2: Free Draw (Notes or Chords) -->
+        <div class="help-content hidden" id="helpTabFree">
+          <div class="help-visual">
+            <svg viewBox="0 0 220 82" width="100%" height="76" fill="none" aria-hidden="true">
+              <!-- Stretching ribbon -->
+              <path class="anim-free-ribbon" d="M64 44 Q110 40 156 44" stroke="#38bdf8" stroke-width="5" stroke-linecap="round" />
+              <path class="anim-free-ribbon" d="M64 44 Q110 40 156 44" stroke="#fffdf7" stroke-width="1.5" stroke-linecap="round" />
+              <!-- Left hand pinch dot -->
+              <g class="anim-hand-left">
+                <circle cx="64" cy="44" r="7" fill="rgba(251,191,36,0.28)" />
+                <circle cx="64" cy="44" r="4" fill="#fbbf24" />
+                <circle cx="64" cy="44" r="1.8" fill="#ffffff" />
+              </g>
+              <!-- Right hand pinch dot -->
+              <g class="anim-hand-right">
+                <circle cx="156" cy="44" r="7" fill="rgba(56,189,248,0.28)" />
+                <circle cx="156" cy="44" r="4" fill="#38bdf8" />
+                <circle cx="156" cy="44" r="1.8" fill="#ffffff" />
+              </g>
+              <!-- One finger crossing downward -->
+              <g class="anim-cross-finger">
+                <circle cx="110" cy="44" r="4.2" fill="#38bdf8" stroke="#ffffff" stroke-width="1.2" />
+              </g>
+              <circle class="anim-cross-ripple" cx="110" cy="44" r="12" stroke="#fde68a" stroke-width="1.8" />
+            </svg>
+          </div>
+          <p class="help-title">Pinch, pull, release, then pluck</p>
+          <p class="help-copy">Pinch thumb &amp; index on both hands, pull slightly to choose your note or chord, release to lock, then swipe an index finger across.</p>
+        </div>
+
+        <!-- Tip 3: Mouse / Touch -->
+        <div class="help-content hidden" id="helpTabPointer">
+          <div class="help-visual">
+            <svg viewBox="0 0 220 82" width="100%" height="76" fill="none" aria-hidden="true">
+              <path d="M48 44 Q110 38 172 44" stroke="#2dd4bf" stroke-width="5" stroke-linecap="round" opacity="0.88" />
+              <path d="M48 44 Q110 38 172 44" stroke="#fffdf7" stroke-width="1.4" stroke-linecap="round" />
+              <g class="anim-pointer-draw">
+                <circle cx="48" cy="44" r="5" fill="#fbbf24" />
+                <circle cx="48" cy="44" r="2" fill="#fffdf5" />
+              </g>
+              <g class="anim-pointer-pluck">
+                <line x1="126" y1="18" x2="126" y2="66" stroke="rgba(253,230,138,0.5)" stroke-width="1.5" stroke-dasharray="3 3" />
+                <circle cx="126" cy="42" r="4.5" fill="#fde047" />
+              </g>
+              <circle class="anim-pointer-ripple" cx="126" cy="42" r="11" stroke="#2dd4bf" stroke-width="1.8" />
+            </svg>
+          </div>
+          <p class="help-title">Drag to draw · Swipe to play</p>
+          <p class="help-copy" id="helpPointerCopy">In Free Draw, drag to create a ribbon then tap <strong>Pluck</strong> to swipe or tap it. In Jam, swipe or tap any string directly.</p>
+        </div>
+      </aside>
+
+      <!-- First screen overlay: Air Chords identity, visual guide, and dual entry points -->
+      <section class="welcome-overlay" id="welcomeOverlay" aria-label="Welcome to Air Chords">
+        <div class="welcome-card">
+          <div class="hero-mark" aria-hidden="true">
+            <svg viewBox="0 0 120 44" width="108" height="40" fill="none">
+              <defs>
+                <linearGradient id="heroRibbon" x1="8" y1="22" x2="112" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#38bdf8" />
+                  <stop offset="50%" stop-color="#2dd4bf" />
+                  <stop offset="100%" stop-color="#fb7185" />
+                </linearGradient>
+              </defs>
+              <circle cx="60" cy="22" r="16" stroke="rgba(56,189,248,0.28)" stroke-width="1.5" />
+              <circle cx="60" cy="22" r="24" stroke="rgba(251,191,36,0.16)" stroke-width="1.2" />
+              <path d="M10 26 Q60 6 110 22" stroke="url(#heroRibbon)" stroke-width="6.5" stroke-linecap="round" />
+              <path d="M10 26 Q60 6 110 22" stroke="#fffdf7" stroke-width="1.6" stroke-linecap="round" opacity="0.92" />
+              <circle cx="10" cy="26" r="5" fill="#fbbf24" />
+              <circle cx="10" cy="26" r="2.2" fill="#fffdf0" />
+              <circle cx="110" cy="22" r="5" fill="#fbbf24" />
+              <circle cx="110" cy="22" r="2.2" fill="#fffdf0" />
+            </svg>
+          </div>
+
+          <h1 class="hero-title">Air Chords</h1>
+          <p class="hero-tagline" id="heroTagline">Pluck one of six ready-made strings.</p>
+
+          <!-- Mode selector placed above the instruction cards -->
+          <div class="welcome-modes" role="group" aria-label="Play mode">
+            <button class="welcome-mode-btn is-active" data-play-mode="jam" type="button" aria-pressed="true">Six-String Jam</button>
+            <button class="welcome-mode-btn" data-play-mode="chords" type="button" aria-pressed="false">Free Chords</button>
+            <button class="welcome-mode-btn" data-play-mode="notes" type="button" aria-pressed="false">Free Notes</button>
+          </div>
+
+          <p class="guide-subnote" id="guideSubnote">Two saved banks of 6 chords — switch anytime with the A/B buttons.</p>
+
+          <!-- Dynamic hand-illustrated looping demos (static under prefers-reduced-motion) -->
+          <div class="guide-steps" id="guideSteps" aria-label="How to play"></div>
+
+          <div class="hero-actions">
+            <button id="startCameraBtn" class="hero-btn hero-btn-primary" type="button">Start Camera</button>
+            <button id="startPointerBtn" class="hero-btn hero-btn-secondary" type="button">Try with mouse or touch</button>
+          </div>
+
+          <p class="hero-privacy">
+            <span class="privacy-dot"></span>
+            Camera stays on your device · Nothing recorded or uploaded
+          </p>
+        </div>
+
+        <p class="hero-credit">
+          Built by
+          <a href="https://www.linkedin.com/in/kathansh-jain-278312350" target="_blank" rel="noopener noreferrer">Kathansh Jain</a>
+        </p>
+      </section>
+
+      <!-- Friendly fallback if camera permission is denied or unavailable -->
+      <section class="welcome-overlay hidden" id="cameraErrorOverlay" aria-live="polite">
+        <div class="welcome-card compact-card">
+          <h2 class="error-title">Camera unavailable</h2>
+          <p class="hero-tagline" id="cameraErrorMessage">
+            Camera access was denied. You can still draw and play Air Chords right now using your mouse or touch.
+          </p>
+          <div class="welcome-modes" role="group" aria-label="Play mode">
+            <button class="welcome-mode-btn is-active" data-play-mode="jam" type="button" aria-pressed="true">Six-String Jam</button>
+            <button class="welcome-mode-btn" data-play-mode="chords" type="button" aria-pressed="false">Free Chords</button>
+            <button class="welcome-mode-btn" data-play-mode="notes" type="button" aria-pressed="false">Free Notes</button>
+          </div>
+
+          <div class="hero-actions">
+            <button id="fallbackPointerBtn" class="hero-btn hero-btn-primary" type="button">Play with mouse or touch</button>
+            <button id="retryCameraBtn" class="hero-btn hero-btn-secondary" type="button">Retry Camera</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Toggleable debug overlay (hidden by default) -->
+      <aside class="debug-panel hidden" id="debugPanel" aria-live="polite" aria-label="Debug counters">
+        <div class="debug-item">
+          <span class="debug-label">Mode</span>
+          <strong id="debugModeValue">Idle</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Bank</span>
+          <strong id="debugBankValue">A</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Hands</span>
+          <strong id="handsCount">0</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Fingertips</span>
+          <strong id="fingertipsCount">0</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Ribbons</span>
+          <strong id="stringsCount">0</strong>
+        </div>
+        <div class="debug-item" id="drawingStatus">
+          <span class="debug-label">Drawing</span>
+          <strong id="drawingValue">Off</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Pull Step</span>
+          <strong id="pullStepValue">—</strong>
+        </div>
+        <div class="debug-item debug-message">
+          <span class="debug-label">Status</span>
+          <strong id="messageValue">Ready</strong>
+        </div>
+      </aside>
+
+      <!-- Side Settings & Chord Library drawer -->
+      <aside class="settings-drawer hidden" id="settingsDrawer" aria-label="Settings and Chord Library">
+        <div class="drawer-header">
+          <div>
+            <h2>Settings &amp; Chords</h2>
+            <p class="drawer-sub">12 roots × 17 chord types. Placed ribbons keep their chords.</p>
+          </div>
+          <button id="closeDrawerBtn" class="icon-close" type="button" aria-label="Close settings">×</button>
+        </div>
+
+        <div class="drawer-body">
+          <section class="drawer-section">
+            <h3>Play Mode</h3>
+            <div class="input-mode-row">
+              <button class="pill-btn flex-1 mode-drawer-btn is-active" data-play-mode="jam" type="button" aria-pressed="true">Six-String Jam</button>
+              <button class="pill-btn flex-1 mode-drawer-btn" data-play-mode="chords" type="button" aria-pressed="false">Free Chords</button>
+              <button class="pill-btn flex-1 mode-drawer-btn" data-play-mode="notes" type="button" aria-pressed="false">Free Notes</button>
+            </div>
+          </section>
+
+          <section class="drawer-section">
+            <h3>Input &amp; Display</h3>
+            <div class="input-mode-row">
+              <button id="switchCameraBtn" class="pill-btn flex-1" type="button">Use Camera</button>
+              <button id="switchPointerBtn" class="pill-btn flex-1" type="button">Mouse / Touch</button>
+            </div>
+            <label class="drawer-slider-row">
+              <span>Stretch sensitivity</span>
+              <strong id="sensitivityLabel">High (Short)</strong>
+              <input id="sensitivitySlider" type="range" min="0" max="100" value="80" aria-label="Stretch sensitivity" />
+            </label>
+            <div class="toggle-row">
+              <button id="perfBtn" class="pill-btn flex-1" type="button" aria-pressed="false">Performance Mode</button>
+              <button id="debugBtn" class="pill-btn flex-1" type="button" aria-pressed="false">Debug Counters</button>
+            </div>
+          </section>
+
+          <section class="drawer-section" id="jamBankSection">
+            <div class="section-title-row">
+              <h3>Six-String Jam Banks</h3>
+              <span class="slot-hint" id="jamEditingHint">Editing A1</span>
+            </div>
+            <div class="input-mode-row jam-tab-row">
+              <button id="editBankABtn" class="pill-btn flex-1 is-active" type="button" aria-pressed="true">Bank A (6)</button>
+              <button id="editBankBBtn" class="pill-btn flex-1" type="button" aria-pressed="false">Bank B (6)</button>
+            </div>
+            <div class="jam-list" id="jamChordList"></div>
+            <p class="drawer-micro-note">Both banks and string order save locally on this device.</p>
+          </section>
+
+          <section class="drawer-section hidden" id="freeBankSection">
+            <div class="section-title-row">
+              <h3>Free-Draw 4-Chord Bank</h3>
+              <span class="slot-hint" id="editingSlotHint">Slot 1</span>
+            </div>
+            <div class="bank-slots" id="bankSlots"></div>
+          </section>
+
+          <section class="drawer-section hidden" id="freeNotesSettingsSection">
+            <div class="section-title-row">
+              <h3>Free Notes Pitch</h3>
+              <span class="slot-hint" id="drawerNotesModeHint">Length</span>
+            </div>
+            <div class="input-mode-row">
+              <button id="drawerLengthModeBtn" class="pill-btn flex-1 is-active" type="button" aria-pressed="true">By Length</button>
+              <button id="drawerExactModeBtn" class="pill-btn flex-1" type="button" aria-pressed="false">Exact Note</button>
+            </div>
+            <div class="drawer-exact-row" id="drawerExactRow">
+              <select id="drawerExactRootSelect" class="exact-select flex-1" aria-label="Exact note name"></select>
+              <select id="drawerExactOctaveSelect" class="exact-select" aria-label="Exact note octave">
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+                <option value="5">5</option>
+                <option value="6" selected>6</option>
+                <option value="7">7</option>
+              </select>
+              <button id="drawerExactPlayBtn" class="mini-play-btn" type="button">Play</button>
+            </div>
+            <p class="drawer-micro-note">When Exact Note is on, every new string uses that exact pitch regardless of draw length. Existing strings never change.</p>
+          </section>
+
+          <section class="drawer-section">
+            <h3>Mood Banks</h3>
+            <div class="preset-grid" id="presetGrid"></div>
+          </section>
+
+          <section class="drawer-section">
+            <div class="section-title-row">
+              <h3>Chord Library (204)</h3>
+              <button id="auditionBtn" class="mini-play-btn" type="button">Play</button>
+            </div>
+            <p class="drawer-micro-note library-note">Chords only — e.g. <strong>E6</strong> here means the <strong>E major sixth chord</strong>. For one single <strong>E6</strong> pitch, use <strong>Free Notes</strong>.</p>
+            <div class="selected-chord-readout" id="builderReadout">C (C Major) · C4 E4 G4</div>
+
+            <div class="picker-label">Root</div>
+            <div class="root-grid" id="rootGrid"></div>
+
+            <div class="picker-label">Type</div>
+            <div class="quality-grid" id="qualityGrid"></div>
+
+            <div class="picker-label">Search</div>
+            <input
+              id="chordSearch"
+              class="chord-search"
+              type="search"
+              placeholder="Try Bm7b5, Cmaj9, F#dim7, Ebsus4..."
+              autocomplete="off"
+            />
+            <div class="search-results" id="searchResults"></div>
+          </section>
+
+          <section class="drawer-section drawer-about">
+            <h3>About</h3>
+            <p class="about-copy"><strong>Air Chords</strong> — Draw a chord in the air. Play it with one finger. All webcam frames stay locally on your device.</p>
+            <p class="about-credit">
+              Built by
+              <a href="https://www.linkedin.com/in/kathansh-jain-278312350" target="_blank" rel="noopener noreferrer">Kathansh Jain</a>
+            </p>
+          </section>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

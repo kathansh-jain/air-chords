@@ -1,0 +1,16 @@
+{
+  "name": "Air Chords",
+  "short_name": "Air Chords",
+  "description": "Draw a chord in the air. Play it with one finger.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#050b18",
+  "theme_color": "#050b18",
+  "icons": [
+    {
+      "src": "./assets/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
