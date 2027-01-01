@@ -109,6 +109,102 @@ export const DEFAULT_JAM_BANKS = {
 export const JAM_STRING_COUNT = 6;
 
 /**
+ * Ready-to-play chord sets for Six-String Jam ("Choose a sound").
+ * Playable chord sets only — never autoplayed. Previewing loads into a
+ * temporary preview bank without overwriting saved A/B banks.
+ */
+export const JAM_PRESETS = [
+  {
+    id: "pop-starter",
+    name: "Pop Starter",
+    featured: true,
+    chords: ["c-maj", "g-maj", "a-min", "f-maj", "d-min", "e-min"],
+  },
+  {
+    id: "lo-fi",
+    name: "Lo-fi",
+    featured: true,
+    chords: ["c-maj7", "a-m7", "d-m7", "g-7", "e-m7", "f-maj7"],
+  },
+  {
+    id: "cinematic",
+    name: "Cinematic",
+    featured: true,
+    chords: ["d-min", "bb-maj", "f-maj", "c-maj", "g-min", "a-sus4"],
+  },
+  {
+    id: "late-night",
+    name: "Late Night",
+    featured: false,
+    chords: ["a-min", "d-min", "f-maj7", "c-maj7", "e-m7", "e-7"],
+  },
+  {
+    id: "sunrise",
+    name: "Sunrise",
+    featured: false,
+    chords: ["d-maj", "g-maj", "a-maj", "b-min", "e-min", "fs-min"],
+  },
+  {
+    id: "rainy-window",
+    name: "Rainy Window",
+    featured: false,
+    chords: ["e-min", "g-maj", "d-maj", "c-maj7", "a-m7", "b-7"],
+  },
+  {
+    id: "acoustic-cafe",
+    name: "Acoustic Cafe",
+    featured: false,
+    chords: ["g-maj", "c-add9", "d-sus4", "e-m7", "a-m7", "d-maj"],
+  },
+  {
+    id: "jazz-lounge",
+    name: "Jazz Lounge",
+    featured: false,
+    chords: ["bb-maj7", "g-m7", "c-m7", "f-7", "eb-maj7", "d-m7"],
+  },
+  {
+    id: "funk-pocket",
+    name: "Funk Pocket",
+    featured: false,
+    chords: ["e-m7", "a-7", "d-9", "g-maj7", "b-m7", "e-9"],
+  },
+  {
+    id: "dreamscape",
+    name: "Dreamscape",
+    featured: false,
+    chords: ["a-maj7", "e-add9", "fs-m7", "d-maj7", "b-m7", "cs-m7"],
+  },
+  {
+    id: "dark-mystery",
+    name: "Dark Mystery",
+    featured: false,
+    chords: ["c-min", "ab-maj7", "f-min", "g-7", "eb-maj7", "bb-sus4"],
+  },
+];
+
+export function getJamPresetById(presetId) {
+  return JAM_PRESETS.find((preset) => preset.id === presetId) || null;
+}
+
+/**
+ * Saves a Six-String Jam preset into Bank A or Bank B without touching the
+ * opposite saved bank. Returns a fresh normalized jam state.
+ */
+export function savePresetToJamBank(jamState, presetId, targetBank) {
+  const preset = getJamPresetById(presetId);
+  const safeState = normalizeJamState(jamState);
+  if (!preset) return safeState;
+  const bankKey = targetBank === "B" ? "B" : "A";
+  return {
+    activeBank: bankKey,
+    banks: {
+      A: bankKey === "A" ? [...preset.chords] : [...safeState.banks.A],
+      B: bankKey === "B" ? [...preset.chords] : [...safeState.banks.B],
+    },
+  };
+}
+
+/**
  * Single-note C-major scale templates & helpers for Free Notes mode.
  * Each octave step shifts MIDI pitch by exactly 12 semitones (exact 2x freq).
  */

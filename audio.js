@@ -8,10 +8,14 @@
 
 import { getChordById } from "./chords.js";
 
+const MAX_ACTIVE_VOICES = 28;
+
 export class PianoAudio {
   constructor() {
     this.ctx = null;
     this.masterGain = null;
+    this.activeVoices = [];
+    this.lastScheduleOffsetMs = 0;
   }
 
   /**
@@ -20,7 +24,7 @@ export class PianoAudio {
   async init() {
     if (!this.ctx) {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AudioContextClass();
+      this.ctx = new AudioContextClass({ latencyHint: "interactive" });
 
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = 0.72;
@@ -30,6 +34,27 @@ export class PianoAudio {
     if (this.ctx.state === "suspended") {
       await this.ctx.resume();
     }
+  }
+
+  getLatencyInfo() {
+    if (!this.ctx) {
+      return {
+        state: "uninitialized",
+        sampleRate: 0,
+        baseLatencyMs: 0,
+        outputLatencyMs: 0,
+        lastScheduleOffsetMs: 0,
+        activeVoices: 0,
+      };
+    }
+    return {
+      state: this.ctx.state,
+      sampleRate: this.ctx.sampleRate || 0,
+      baseLatencyMs: (this.ctx.baseLatency || 0) * 1000,
+      outputLatencyMs: (this.ctx.outputLatency || 0) * 1000,
+      lastScheduleOffsetMs: this.lastScheduleOffsetMs,
+      activeVoices: this.activeVoices.length,
+    };
   }
 
   /**
@@ -42,7 +67,9 @@ export class PianoAudio {
       this.ctx.resume();
     }
     const clampedVelocity = Math.min(1, Math.max(0.35, velocity));
-    this._triggerPianoNote(noteObj.freq, this.ctx.currentTime, clampedVelocity * 0.62);
+    const startTime = this.ctx.currentTime;
+    this.lastScheduleOffsetMs = Math.max(0, (startTime - this.ctx.currentTime) * 1000);
+    this._triggerPianoNote(noteObj.freq, startTime, clampedVelocity * 0.62);
     return noteObj;
   }
 
@@ -67,18 +94,39 @@ export class PianoAudio {
     const now = this.ctx.currentTime;
     const clampedVelocity = Math.min(1, Math.max(0.35, velocity));
     const perNoteScale = 0.72 / Math.sqrt(Math.max(3, chord.notes.length));
+    this.lastScheduleOffsetMs = 0;
 
     chord.notes.forEach(({ freq }, index) => {
-      // Subtle stagger (~7 ms) gives triads and 9th chords a natural strummed warmth.
-      this._triggerPianoNote(freq, now + index * 0.007, clampedVelocity * perNoteScale);
+      // Subtle stagger (~3.5 ms) preserves acoustic warmth with crisp pluck immediacy.
+      this._triggerPianoNote(freq, now + index * 0.0035, clampedVelocity * perNoteScale);
     });
 
     return chord;
   }
 
+  _evictOldestVoiceIfNeeded(now) {
+    while (this.activeVoices.length >= MAX_ACTIVE_VOICES) {
+      const oldest = this.activeVoices.shift();
+      if (!oldest || oldest.ended) continue;
+      oldest.ended = true;
+      try {
+        oldest.noteGain.gain.cancelScheduledValues(now);
+        oldest.noteGain.gain.setTargetAtTime(0.0001, now, 0.012);
+        const stopAt = now + 0.045;
+        for (const osc of oldest.oscs) {
+          osc.stop(stopAt);
+        }
+      } catch {
+        // Ignore already-stopped oscillator nodes.
+      }
+    }
+  }
+
   _triggerPianoNote(freq, startTime, gainAmount) {
     const ctx = this.ctx;
     const duration = 2.3;
+
+    this._evictOldestVoiceIfNeeded(startTime);
 
     const filter = ctx.createBiquadFilter();
     filter.type = "lowpass";
@@ -90,7 +138,8 @@ export class PianoAudio {
 
     const noteGain = ctx.createGain();
     noteGain.gain.setValueAtTime(0.0001, startTime);
-    noteGain.gain.linearRampToValueAtTime(gainAmount, startTime + 0.012);
+    // 5 ms attack feels instantaneous while staying click-free.
+    noteGain.gain.linearRampToValueAtTime(gainAmount, startTime + 0.005);
     noteGain.gain.exponentialRampToValueAtTime(gainAmount * 0.45, startTime + 0.18);
     noteGain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
 
@@ -103,6 +152,11 @@ export class PianoAudio {
       { ratio: 3, type: "sine", level: 0.12, detune: -1.4 },
     ];
 
+    const oscs = [];
+    const voice = { noteGain, filter, oscs, ended: false };
+    this.activeVoices.push(voice);
+
+    let lastOsc = null;
     for (const partial of partials) {
       const osc = ctx.createOscillator();
       const partialGain = ctx.createGain();
@@ -117,6 +171,22 @@ export class PianoAudio {
 
       osc.start(startTime);
       osc.stop(startTime + duration + 0.05);
+      oscs.push(osc);
+      lastOsc = osc;
+    }
+
+    if (lastOsc) {
+      lastOsc.onended = () => {
+        voice.ended = true;
+        const idx = this.activeVoices.indexOf(voice);
+        if (idx !== -1) this.activeVoices.splice(idx, 1);
+        try {
+          filter.disconnect();
+          noteGain.disconnect();
+        } catch {
+          // Ignore disconnect errors on torn-down context.
+        }
+      };
     }
   }
 }

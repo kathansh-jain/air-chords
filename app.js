@@ -23,6 +23,7 @@ import {
   DEFAULT_NOTE_OCTAVE,
   DEFAULT_PULL_SENSITIVITY,
   EXACT_NOTE_OPTIONS,
+  JAM_PRESETS,
   NOTE_OCTAVE_MAX,
   NOTE_OCTAVE_MIN,
   PRESET_BANKS,
@@ -31,12 +32,14 @@ import {
   ROOTS,
   createNoteFromRootOctave,
   getChordById,
+  getJamPresetById,
   getOctaveRangeLabel,
   getSensitivityLabel,
   getStringAccent,
   normalizeJamState,
   pushRecentChord,
   resolveFreeNoteDraft,
+  savePresetToJamBank,
   searchChords,
   selectNoteByStringLength,
   selectStepByPullDelta,
@@ -47,6 +50,8 @@ import {
   DEFAULT_PLUCK_COOLDOWN_MS,
   ENDPOINT_GRAB_RADIUS_PX,
   ENDPOINT_GRAB_RADIUS_TOUCH_PX,
+  ERASE_HIT_RADIUS_PX,
+  ERASE_HIT_RADIUS_TOUCH_PX,
   FINGERTIP_COLORS,
   MIN_STRING_LENGTH_PX,
   PalmSwipeDetector,
@@ -56,8 +61,11 @@ import {
   computeStatusFlags,
   createLockedString,
   distance,
+  eraseStringAt,
   evaluateSwipeAcrossStrings,
   findNearestEndpoint,
+  findNearestStringForErase,
+  getCoverTransform,
   getFingertips,
   getNormalizedLengthRatio,
   getStringLabelPosition,
@@ -65,7 +73,10 @@ import {
   isOpenPalm,
   isPinching,
   landmarkToCanvas,
+  landmarkToCanvasWithTransform,
+  recordDrawAction,
   resolveStringPixels,
+  undoFreeDrawAction,
 } from "./geometry.js";
 
 const MEDIAPIPE_WASM_URL =
@@ -79,6 +90,10 @@ const RIPPLE_DURATION_MS = 680;
 const SPARK_DURATION_MS = 520;
 const BANK_SLIDE_DURATION_MS = 380;
 const TAP_PLUCK_RADIUS_PX = 22;
+const TRACK_MAX_WIDTH_PX = 416;
+const VIBRATION_SEGMENTS = 26;
+const PERF_FRAME_WINDOW = 90;
+const PERF_DETECT_WINDOW = 45;
 
 const STORAGE_KEY_BANK = "air-chords-bank-v1";
 const STORAGE_KEY_SENSITIVITY = "air-chords-sensitivity-v1";
@@ -108,7 +123,9 @@ const retryCameraBtn = document.getElementById("retryCameraBtn");
 
 const toolbar = document.getElementById("toolbar");
 const undoBtn = document.getElementById("undoBtn");
+const eraseBtn = document.getElementById("eraseBtn");
 const clearBtn = document.getElementById("clearBtn");
+const eraseHintBar = document.getElementById("eraseHintBar");
 const octaveControl = document.getElementById("octaveControl");
 const octDownBtn = document.getElementById("octDownBtn");
 const octUpBtn = document.getElementById("octUpBtn");
@@ -141,6 +158,23 @@ const jamBankHud = document.getElementById("jamBankHud");
 const bankABtn = document.getElementById("bankABtn");
 const bankBBtn = document.getElementById("bankBBtn");
 const bankSwipeStatusEl = document.getElementById("bankSwipeStatus");
+const soundPickerBtn = document.getElementById("soundPickerBtn");
+const soundPickerPanel = document.getElementById("soundPickerPanel");
+const closeSoundPickerBtn = document.getElementById("closeSoundPickerBtn");
+const featuredPresetsEl = document.getElementById("featuredPresetsEl");
+const morePresetsToggleBtn = document.getElementById("morePresetsToggleBtn");
+const morePresetsEl = document.getElementById("morePresetsEl");
+const soundPickerFooter = document.getElementById("soundPickerFooter");
+const pickerFooterLabel = document.getElementById("pickerFooterLabel");
+const pickerSaveABtn = document.getElementById("pickerSaveABtn");
+const pickerSaveBBtn = document.getElementById("pickerSaveBBtn");
+const pickerReturnBtn = document.getElementById("pickerReturnBtn");
+const jamPreviewBar = document.getElementById("jamPreviewBar");
+const previewBarLabel = document.getElementById("previewBarLabel");
+const previewSaveABtn = document.getElementById("previewSaveABtn");
+const previewSaveBBtn = document.getElementById("previewSaveBBtn");
+const previewReturnBtn = document.getElementById("previewReturnBtn");
+const openSoundFromDrawerBtn = document.getElementById("openSoundFromDrawerBtn");
 const pointerModeToggle = document.getElementById("pointerModeToggle");
 const modeDrawBtn = document.getElementById("modeDrawBtn");
 const modePluckBtn = document.getElementById("modePluckBtn");
@@ -191,12 +225,28 @@ const fingertipsCountEl = document.getElementById("fingertipsCount");
 const stringsCountEl = document.getElementById("stringsCount");
 const drawingValueEl = document.getElementById("drawingValue");
 const pullStepValueEl = document.getElementById("pullStepValue");
+const fpsValueEl = document.getElementById("fpsValue");
+const trackMsValueEl = document.getElementById("trackMsValue");
+const skippedFramesValueEl = document.getElementById("skippedFramesValue");
+const audioDelayValueEl = document.getElementById("audioDelayValue");
 const messageValueEl = document.getElementById("messageValue");
 const drawingStatusEl = document.getElementById("drawingStatus");
 
 const audio = new PianoAudio();
 const palmSwipeDetector = new PalmSwipeDetector();
 const handTracker = new AdaptiveHandTracker();
+
+// Low-res offscreen tracking canvas keeps visible webcam crisp while cutting
+// MediaPipe pixel uploads by ~5x-9x per frame.
+const trackCanvas = document.createElement("canvas");
+const trackCtx = trackCanvas.getContext("2d", { alpha: false, desynchronized: true });
+
+// Reusable per-frame render caches to eliminate steady-state allocations.
+const labelWidthCache = new Map();
+const ribbonGradientCache = new Map();
+const spineScratchX = new Float32Array(VIBRATION_SEGMENTS + 1);
+const spineScratchY = new Float32Array(VIBRATION_SEGMENTS + 1);
+const RIBBON_FONT = "700 13px Inter, system-ui, sans-serif";
 
 function loadInitialBank() {
   try {
@@ -297,9 +347,33 @@ const state = {
   // Camera & MediaPipe state
   stream: null,
   handLandmarker: null,
+  activeDelegate: "—",
   lastVideoTime: -1,
+  lastDetectTimestampMs: 0,
+  latestVideoFrameSeq: 0,
+  processedVideoFrameSeq: 0,
+  latestVideoFrameMs: 0,
+  rvfcHandle: null,
+  trackingBusy: false,
+  nextAllowedDetectMs: 0,
+  lastDebugRefreshMs: 0,
   handsCount: 0,
   fingertipsCount: 0,
+
+  // Performance telemetry (read-only snapshot via window.getAirChordsPerf())
+  perf: {
+    lastRafMs: 0,
+    frameTimesMs: [],
+    detectTimesMs: [],
+    skippedVideoFrames: 0,
+    lastDetectMs: 0,
+    lastPluckToAudioMs: 0,
+    lastCrossingLatencyMs: 0,
+  },
+
+  // Memoized DOM keys to eliminate per-frame layout/text churn
+  lastCoachVisualKey: "",
+  lastSwipeBadgeKey: "",
 
   // Pointer (mouse/touch) state
   pointerAction: "draw", // "draw" | "pluck"
@@ -310,10 +384,12 @@ const state = {
   pointerStartNorm: null,
   pointerMoved: false,
 
-  // Six-String Jam (two saved banks of 6 editable strings)
+  // Six-String Jam (two saved banks of 6 editable strings + non-destructive preset preview)
   jam: initialJam,
   editingJamBank: initialJam.activeBank,
   editingJamIndex: 0,
+  previewPresetId: null,
+  morePresetsExpanded: false,
   jamStrings: buildJamStrings(
     initialJam.banks[initialJam.activeBank],
     initialJam.activeBank,
@@ -344,10 +420,16 @@ const state = {
   hoverEndpoint: null, // { stringId, endpoint }
   activeResize: null,  // { source, trackId?, pointerId?, stringId, endpoint }
 
-  // Free-draw placed ribbons (separate from Six-String Jam)
+  // Single-string Erase mode (Free Chords / Free Notes only; click/tap only)
+  isEraseMode: false,
+  hoverEraseStringId: null,
+
+  // Free-draw placed ribbons & per-mode LIFO undo stacks (separate from Six-String Jam)
   nextStringId: 1,
   freeChordStrings: [],
   freeNoteStrings: [],
+  freeChordUndoStack: [],
+  freeNoteUndoStack: [],
 
   // Last 4 chords/notes played
   recentChords: [],
@@ -386,6 +468,7 @@ startPointerBtn.addEventListener("click", handleStartPointerMode);
 fallbackPointerBtn.addEventListener("click", handleStartPointerMode);
 
 undoBtn.addEventListener("click", handleUndoLast);
+eraseBtn.addEventListener("click", () => setEraseMode(!state.isEraseMode));
 clearBtn.addEventListener("click", handleClearAll);
 octDownBtn.addEventListener("click", () => shiftNoteOctave(-1));
 octUpBtn.addEventListener("click", () => shiftNoteOctave(1));
@@ -410,6 +493,20 @@ bankABtn.addEventListener("click", () => switchJamBank("A", "button"));
 bankBBtn.addEventListener("click", () => switchJamBank("B", "button"));
 helpBankABtn.addEventListener("click", () => switchJamBank("A", "button"));
 helpBankBBtn.addEventListener("click", () => switchJamBank("B", "button"));
+
+soundPickerBtn.addEventListener("click", () => toggleSoundPicker());
+closeSoundPickerBtn.addEventListener("click", () => toggleSoundPicker(false));
+morePresetsToggleBtn.addEventListener("click", toggleMorePresets);
+previewSaveABtn.addEventListener("click", () => savePreviewToBank("A"));
+previewSaveBBtn.addEventListener("click", () => savePreviewToBank("B"));
+previewReturnBtn.addEventListener("click", () => exitPresetPreview("return"));
+pickerSaveABtn.addEventListener("click", () => savePreviewToBank("A"));
+pickerSaveBBtn.addEventListener("click", () => savePreviewToBank("B"));
+pickerReturnBtn.addEventListener("click", () => exitPresetPreview("return"));
+openSoundFromDrawerBtn.addEventListener("click", () => {
+  toggleDrawer(false);
+  toggleSoundPicker(true);
+});
 
 for (const tabBtn of document.querySelectorAll("[data-help-tab]")) {
   tabBtn.addEventListener("click", () => showHelpTab(tabBtn.dataset.helpTab));
@@ -465,6 +562,7 @@ updateSensitivityUI();
 updateFreeNotesControlsUI();
 syncPlayModeUI();
 renderJamBankHud();
+renderSoundPresets();
 renderJamEditorUI();
 renderFreeBankUI();
 renderPresetGrid();
@@ -498,6 +596,57 @@ function getActiveStringsList() {
   return state.freeChordStrings;
 }
 
+function getActiveUndoStack() {
+  if (state.playMode === "notes") return state.freeNoteUndoStack;
+  return state.freeChordUndoStack;
+}
+
+function positionEraseHintBar() {
+  if (!state.isEraseMode || eraseHintBar.classList.contains("hidden")) return;
+  const exactBarVisible =
+    state.playMode === "notes" && state.noteSelectionMode === "exact" && !exactNoteBar.classList.contains("hidden");
+  const anchorEl = exactBarVisible ? exactNoteBar : toolbar;
+  const rect = anchorEl.getBoundingClientRect();
+  if (rect.height > 0) {
+    eraseHintBar.style.top = `${Math.round(rect.bottom + 8)}px`;
+  } else {
+    eraseHintBar.style.top = exactBarVisible ? "104px" : "";
+  }
+}
+
+function setEraseMode(enabled) {
+  const canErase = state.playMode !== "jam" && !state.isPerformanceMode;
+  const next = Boolean(enabled && canErase);
+  state.isEraseMode = next;
+  state.hoverEraseStringId = null;
+
+  if (next) {
+    state.isDrawing = false;
+    state.draftString = null;
+    state.activeResize = null;
+    state.hoverEndpoint = null;
+    canvas.classList.remove("is-grab-cursor", "is-grabbing-cursor");
+  }
+
+  eraseBtn.classList.toggle("is-active", next);
+  eraseBtn.setAttribute("aria-pressed", String(next));
+  eraseHintBar.classList.toggle("hidden", !next);
+  if (next) {
+    positionEraseHintBar();
+  }
+
+  canvas.classList.toggle("is-erase-cursor", next);
+  canvas.classList.toggle("is-erase-hover", false);
+  // Allow clicking/tapping strings to erase even while camera mode is running.
+  canvas.style.pointerEvents = state.mode === "pointer" || next ? "auto" : "none";
+
+  updateActionButtons();
+  updateResizeTipUI();
+  updatePointerHint();
+  setMessage(next ? "Click or tap a string to remove it." : "Erase mode off");
+  updateDebugUI();
+}
+
 function setPlayMode(nextMode) {
   if (!["jam", "chords", "notes"].includes(nextMode)) return;
   state.playMode = nextMode;
@@ -505,9 +654,11 @@ function setPlayMode(nextMode) {
   state.draftString = null;
   state.hoverEndpoint = null;
   state.activeResize = null;
+  setEraseMode(false);
   palmSwipeDetector.reset();
 
   if (nextMode === "jam") {
+    state.previewPresetId = null;
     state.jamStrings = buildJamStrings(
       state.jam.banks[state.jam.activeBank],
       state.jam.activeBank,
@@ -515,9 +666,12 @@ function setPlayMode(nextMode) {
       getStringAccent
     );
     state.outgoingJamStrings = null;
+  } else {
+    toggleSoundPicker(false);
   }
 
   syncPlayModeUI();
+  renderJamBankHud();
   renderBuilderGrids();
   updateActionButtons();
   updatePointerHint();
@@ -551,19 +705,26 @@ function getCoachHighlightStringId() {
 
 function setCoachVisual(text, variant = "default") {
   if (!firstPlayCoachEl || !coachTextEl) return;
-  if (!text || state.isPerformanceMode) {
-    firstPlayCoachEl.classList.add("hidden");
+  if (!text || state.isPerformanceMode || state.isEraseMode) {
+    if (state.lastCoachVisualKey !== "hidden") {
+      firstPlayCoachEl.classList.add("hidden");
+      state.lastCoachVisualKey = "hidden";
+    }
     return;
   }
+
+  const exactBarVisible =
+    state.playMode === "notes" && state.noteSelectionMode === "exact" && !exactNoteBar.classList.contains("hidden");
+  const topOffset = exactBarVisible ? "104px" : "";
+  const key = `${text}|${variant}|${topOffset}`;
+  if (key === state.lastCoachVisualKey) return;
+  state.lastCoachVisualKey = key;
 
   coachTextEl.textContent = text;
   firstPlayCoachEl.classList.remove("hidden", "is-fading", "is-detecting", "is-success");
   if (variant === "detecting") firstPlayCoachEl.classList.add("is-detecting");
   if (variant === "success") firstPlayCoachEl.classList.add("is-success");
-
-  const exactBarVisible =
-    state.playMode === "notes" && state.noteSelectionMode === "exact" && !exactNoteBar.classList.contains("hidden");
-  firstPlayCoachEl.style.top = exactBarVisible ? "104px" : "";
+  firstPlayCoachEl.style.top = topOffset;
 }
 
 function updateFirstPlayCoach(nowMs) {
@@ -699,33 +860,33 @@ function updateSwipeStatusBadge(swipeStatus) {
   state.swipeStatus = swipeStatus;
   if (!bankSwipeStatusEl) return;
 
-  bankSwipeStatusEl.classList.remove("is-ready", "is-swiping", "is-switched");
+  const isSwitchedWindow = performance.now() < state.lastBankSwitchDisplayUntilMs;
+  let text = "Open palm →";
+  let cls = "";
 
   if (state.mode === "pointer") {
-    bankSwipeStatusEl.textContent =
-      performance.now() < state.lastBankSwitchDisplayUntilMs
-        ? `Bank switched → ${state.jam.activeBank}`
-        : "Tap A / B";
-    if (performance.now() < state.lastBankSwitchDisplayUntilMs) {
-      bankSwipeStatusEl.classList.add("is-switched");
-    }
-    return;
+    text = isSwitchedWindow ? `Bank switched → ${state.jam.activeBank}` : "Tap A / B";
+    cls = isSwitchedWindow ? "is-switched" : "";
+  } else if (swipeStatus === "switched" || isSwitchedWindow) {
+    text = `Bank switched → ${state.jam.activeBank}`;
+    cls = "is-switched";
+  } else if (swipeStatus === "swiping") {
+    text = "Swiping →";
+    cls = "is-swiping";
+  } else if (swipeStatus === "ready") {
+    text = "Swipe ready";
+    cls = "is-ready";
+  } else if (swipeStatus === "cooldown") {
+    text = "Hold steady…";
   }
 
-  if (swipeStatus === "switched" || performance.now() < state.lastBankSwitchDisplayUntilMs) {
-    bankSwipeStatusEl.textContent = `Bank switched → ${state.jam.activeBank}`;
-    bankSwipeStatusEl.classList.add("is-switched");
-  } else if (swipeStatus === "swiping") {
-    bankSwipeStatusEl.textContent = "Swiping →";
-    bankSwipeStatusEl.classList.add("is-swiping");
-  } else if (swipeStatus === "ready") {
-    bankSwipeStatusEl.textContent = "Swipe ready";
-    bankSwipeStatusEl.classList.add("is-ready");
-  } else if (swipeStatus === "cooldown") {
-    bankSwipeStatusEl.textContent = "Hold steady…";
-  } else {
-    bankSwipeStatusEl.textContent = "Open palm →";
-  }
+  const key = `${text}|${cls}`;
+  if (key === state.lastSwipeBadgeKey) return;
+  state.lastSwipeBadgeKey = key;
+
+  bankSwipeStatusEl.classList.remove("is-ready", "is-swiping", "is-switched");
+  bankSwipeStatusEl.textContent = text;
+  if (cls) bankSwipeStatusEl.classList.add(cls);
 }
 
 function syncPlayModeUI() {
@@ -742,11 +903,25 @@ function syncPlayModeUI() {
   renderWelcomeGuide();
 
   undoBtn.classList.toggle("hidden", isJam);
+  eraseBtn.classList.toggle("hidden", isJam);
   clearBtn.classList.toggle("hidden", isJam);
+  if (isJam && state.isEraseMode) {
+    setEraseMode(false);
+  }
+  eraseHintBar.classList.toggle("hidden", isJam || !state.isEraseMode || state.isPerformanceMode);
+  if (!isJam && state.isEraseMode) {
+    positionEraseHintBar();
+  }
   octaveControl.classList.toggle("hidden", !isNotes);
   exactNoteBtn.classList.toggle("hidden", !isNotes);
   exactNoteBar.classList.toggle("hidden", !(isNotes && state.noteSelectionMode === "exact"));
   jamBankHud.classList.toggle("hidden", !isJam);
+  jamPreviewBar.classList.toggle("hidden", !(isJam && state.previewPresetId));
+  if (!isJam) {
+    soundPickerPanel.classList.add("hidden");
+    soundPickerBtn.classList.remove("is-active");
+    soundPickerBtn.setAttribute("aria-expanded", "false");
+  }
 
   jamBankSection.classList.toggle("hidden", !isJam);
   freeBankSection.classList.toggle("hidden", !isChords);
@@ -1067,7 +1242,8 @@ function getDraftSingleNote(deltaRatio, prevStep) {
 
 function switchJamBank(targetBank, source = "button") {
   const nextBank = targetBank === "B" ? "B" : "A";
-  if (nextBank === state.jam.activeBank) return;
+  const wasPreviewing = Boolean(state.previewPresetId);
+  if (!wasPreviewing && nextBank === state.jam.activeBank) return;
 
   const nowMs = performance.now();
   // Keep outgoing bank ribbons so they slide smoothly off right while incoming slides in left.
@@ -1075,6 +1251,7 @@ function switchJamBank(targetBank, source = "button") {
   state.bankTransitionStartMs = nowMs;
   state.bankTransitionUntilMs = nowMs + BANK_SLIDE_DURATION_MS;
 
+  state.previewPresetId = null;
   state.jam.activeBank = nextBank;
   state.lastBankSwitchDisplayUntilMs = nowMs + 1150;
   state.jamStrings = buildJamStrings(
@@ -1086,23 +1263,198 @@ function switchJamBank(targetBank, source = "button") {
 
   savePreferences();
   renderJamBankHud(true);
+  renderSoundPresets();
   updateSwipeStatusBadge("switched");
   setMessage(
     source === "swipe"
       ? `Bank switched → ${nextBank} (plucks suppressed)`
-      : `Bank switched → ${nextBank}`
+      : wasPreviewing
+        ? `Returned to Bank ${nextBank}`
+        : `Bank switched → ${nextBank}`
   );
   updateDebugUI();
 }
 
+function syncPreviewBarVisibility() {
+  const isJam = state.playMode === "jam";
+  const pickerOpen = !soundPickerPanel.classList.contains("hidden");
+  jamPreviewBar.classList.toggle("hidden", !(isJam && state.previewPresetId && !pickerOpen));
+}
+
+function toggleSoundPicker(forceOpen) {
+  if (state.playMode !== "jam") return;
+  const isHidden = soundPickerPanel.classList.contains("hidden");
+  const open = typeof forceOpen === "boolean" ? forceOpen : isHidden;
+  soundPickerPanel.classList.toggle("hidden", !open);
+  soundPickerBtn.classList.toggle("is-active", open);
+  soundPickerBtn.setAttribute("aria-expanded", String(open));
+  if (open) {
+    dismissHelpPanel();
+    renderSoundPresets();
+  } else {
+    syncPreviewBarVisibility();
+  }
+}
+
+function toggleMorePresets() {
+  state.morePresetsExpanded = !state.morePresetsExpanded;
+  const moreCount = JAM_PRESETS.filter((p) => !p.featured).length;
+  morePresetsEl.classList.toggle("hidden", !state.morePresetsExpanded);
+  morePresetsToggleBtn.setAttribute("aria-expanded", String(state.morePresetsExpanded));
+  morePresetsToggleBtn.textContent = state.morePresetsExpanded
+    ? "Hide more presets ▴"
+    : `More presets (${moreCount}) ▾`;
+}
+
+function previewJamPreset(presetId) {
+  const preset = getJamPresetById(presetId);
+  if (!preset || state.playMode !== "jam") return;
+
+  const nowMs = performance.now();
+  state.outgoingJamStrings = state.jamStrings;
+  state.bankTransitionStartMs = nowMs;
+  state.bankTransitionUntilMs = nowMs + BANK_SLIDE_DURATION_MS;
+
+  // Loads all 6 playable strings into a temporary preview bank — never touches saved A/B!
+  state.previewPresetId = preset.id;
+  state.jamStrings = buildJamStrings(preset.chords, "P", getChordById, getStringAccent);
+  renderJamBankHud(true);
+  renderSoundPresets();
+  setMessage(`Previewing ${preset.name} (Bank A/B unchanged)`);
+  updateDebugUI();
+}
+
+function savePreviewToBank(targetBank) {
+  if (!state.previewPresetId) return;
+  const preset = getJamPresetById(state.previewPresetId);
+  if (!preset) return;
+  const bankKey = targetBank === "B" ? "B" : "A";
+
+  const nowMs = performance.now();
+  state.outgoingJamStrings = state.jamStrings;
+  state.bankTransitionStartMs = nowMs;
+  state.bankTransitionUntilMs = nowMs + BANK_SLIDE_DURATION_MS;
+
+  state.jam = savePresetToJamBank(state.jam, preset.id, bankKey);
+  state.editingJamBank = bankKey;
+  state.previewPresetId = null;
+  state.lastBankSwitchDisplayUntilMs = nowMs + 1150;
+  state.jamStrings = buildJamStrings(
+    state.jam.banks[bankKey],
+    bankKey,
+    getChordById,
+    getStringAccent
+  );
+
+  savePreferences();
+  renderJamBankHud(true);
+  renderJamEditorUI();
+  renderBuilderGrids();
+  renderSoundPresets();
+  toggleSoundPicker(false);
+  updateSwipeStatusBadge("switched");
+  setMessage(`Saved ${preset.name} → Bank ${bankKey}`);
+  updateDebugUI();
+}
+
+function exitPresetPreview() {
+  if (!state.previewPresetId) return;
+  const nowMs = performance.now();
+  state.outgoingJamStrings = state.jamStrings;
+  state.bankTransitionStartMs = nowMs;
+  state.bankTransitionUntilMs = nowMs + BANK_SLIDE_DURATION_MS;
+
+  state.previewPresetId = null;
+  state.jamStrings = buildJamStrings(
+    state.jam.banks[state.jam.activeBank],
+    state.jam.activeBank,
+    getChordById,
+    getStringAccent
+  );
+  renderJamBankHud(true);
+  renderSoundPresets();
+  setMessage(`Returned to saved Bank ${state.jam.activeBank}`);
+  updateDebugUI();
+}
+
+function createPresetCard(preset) {
+  const isPreviewing = state.previewPresetId === preset.id;
+  const card = document.createElement("button");
+  card.type = "button";
+  card.className = "sound-preset-card";
+  card.dataset.jamPresetId = preset.id;
+  if (isPreviewing) card.classList.add("is-previewing");
+
+  const top = document.createElement("div");
+  top.className = "sound-preset-top";
+
+  const name = document.createElement("span");
+  name.className = "sound-preset-name";
+  name.textContent = preset.name;
+  top.appendChild(name);
+
+  if (isPreviewing || preset.featured) {
+    const badge = document.createElement("span");
+    badge.className = "sound-preset-badge";
+    badge.textContent = isPreviewing ? "Previewing" : "Featured";
+    top.appendChild(badge);
+  }
+
+  const chords = document.createElement("span");
+  chords.className = "sound-preset-chords";
+  chords.textContent = preset.chords.map((id) => getChordById(id).name).join(" · ");
+
+  card.append(top, chords);
+  card.addEventListener("click", () => previewJamPreset(preset.id));
+  return card;
+}
+
+function renderSoundPresets() {
+  if (!featuredPresetsEl || !morePresetsEl) return;
+  const featured = JAM_PRESETS.filter((p) => p.featured);
+  const more = JAM_PRESETS.filter((p) => !p.featured);
+
+  featuredPresetsEl.innerHTML = "";
+  for (const preset of featured) {
+    featuredPresetsEl.appendChild(createPresetCard(preset));
+  }
+
+  morePresetsEl.innerHTML = "";
+  for (const preset of more) {
+    morePresetsEl.appendChild(createPresetCard(preset));
+  }
+
+  morePresetsEl.classList.toggle("hidden", !state.morePresetsExpanded);
+  morePresetsToggleBtn.setAttribute("aria-expanded", String(state.morePresetsExpanded));
+  morePresetsToggleBtn.textContent = state.morePresetsExpanded
+    ? "Hide more presets ▴"
+    : `More presets (${more.length}) ▾`;
+
+  const activePreset = state.previewPresetId ? getJamPresetById(state.previewPresetId) : null;
+  syncPreviewBarVisibility();
+  soundPickerFooter.classList.toggle("hidden", !activePreset);
+
+  if (activePreset) {
+    const returnText = `Back to ${state.jam.activeBank}`;
+    previewBarLabel.textContent = `Preview: ${activePreset.name}`;
+    pickerFooterLabel.textContent = `Previewing ${activePreset.name} · saved A/B untouched`;
+    previewReturnBtn.textContent = returnText;
+    pickerReturnBtn.textContent = returnText;
+  }
+}
+
 function renderJamBankHud(flash = false) {
-  const isA = state.jam.activeBank === "A";
+  const isPreview = Boolean(state.previewPresetId);
+  const isA = !isPreview && state.jam.activeBank === "A";
+  const isB = !isPreview && state.jam.activeBank === "B";
   bankABtn.classList.toggle("is-active", isA);
   bankABtn.setAttribute("aria-pressed", String(isA));
-  bankBBtn.classList.toggle("is-active", !isA);
-  bankBBtn.setAttribute("aria-pressed", String(!isA));
+  bankBBtn.classList.toggle("is-active", isB);
+  bankBBtn.setAttribute("aria-pressed", String(isB));
   helpBankABtn.classList.toggle("is-active", isA);
-  helpBankBBtn.classList.toggle("is-active", !isA);
+  helpBankBBtn.classList.toggle("is-active", isB);
+
+  syncPreviewBarVisibility();
 
   if (flash) {
     jamBankHud.classList.remove("is-switched");
@@ -1210,12 +1562,16 @@ function showPlayingUI() {
   pointerModeToggle.classList.toggle("hidden", !isPointer || state.playMode === "jam");
   updatePointerHint();
 
-  canvas.style.pointerEvents = isPointer ? "auto" : "none";
+  canvas.style.pointerEvents = isPointer || state.isEraseMode ? "auto" : "none";
   switchCameraBtn.classList.toggle("is-active", state.mode === "camera");
   switchPointerBtn.classList.toggle("is-active", isPointer);
 }
 
 function stopCameraStream() {
+  if (state.rvfcHandle !== null && typeof video.cancelVideoFrameCallback === "function") {
+    video.cancelVideoFrameCallback(state.rvfcHandle);
+    state.rvfcHandle = null;
+  }
   if (state.stream) {
     for (const track of state.stream.getTracks()) track.stop();
     state.stream = null;
@@ -1225,8 +1581,49 @@ function stopCameraStream() {
   state.prevTracks = [];
   state.handsCount = 0;
   state.fingertipsCount = 0;
+  state.trackingBusy = false;
+  state.latestVideoFrameSeq = 0;
+  state.processedVideoFrameSeq = 0;
+  state.nextAllowedDetectMs = 0;
   handTracker.reset();
   palmSwipeDetector.reset();
+}
+
+function scheduleVideoFrameLatch() {
+  if (typeof video.requestVideoFrameCallback !== "function") return;
+  if (state.rvfcHandle !== null) {
+    video.cancelVideoFrameCallback(state.rvfcHandle);
+  }
+  const onFrame = (nowMs) => {
+    state.rvfcHandle = null;
+    if (state.mode !== "camera") return;
+    // Always keep only the newest decoded camera frame (never queue old frames).
+    state.latestVideoFrameSeq += 1;
+    state.latestVideoFrameMs = nowMs;
+    if (!video.paused && !video.ended) {
+      state.rvfcHandle = video.requestVideoFrameCallback(onFrame);
+    }
+  };
+  state.rvfcHandle = video.requestVideoFrameCallback(onFrame);
+}
+
+function prepareTrackingFrame() {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh || !trackCtx) return video;
+
+  if (vw <= TRACK_MAX_WIDTH_PX) {
+    return video;
+  }
+
+  const targetW = TRACK_MAX_WIDTH_PX;
+  const targetH = Math.max(1, Math.round((vh * targetW) / vw));
+  if (trackCanvas.width !== targetW || trackCanvas.height !== targetH) {
+    trackCanvas.width = targetW;
+    trackCanvas.height = targetH;
+  }
+  trackCtx.drawImage(video, 0, 0, targetW, targetH);
+  return trackCanvas;
 }
 
 async function handleStartPointerMode() {
@@ -1290,10 +1687,17 @@ async function handleStartCamera() {
 
     state.mode = "camera";
     state.lastVideoTime = -1;
+    state.latestVideoFrameSeq = 0;
+    state.processedVideoFrameSeq = 0;
+    state.lastDetectTimestampMs = 0;
+    state.nextAllowedDetectMs = 0;
+    state.perf.skippedVideoFrames = 0;
+    state.perf.detectTimesMs.length = 0;
     state.isDrawing = false;
     state.draftString = null;
     handTracker.reset();
     palmSwipeDetector.reset();
+    scheduleVideoFrameLatch();
     showPlayingUI();
     syncPlayModeUI();
     if (!state.hasFirstPluckCompleted) {
@@ -1357,9 +1761,12 @@ async function createHandLandmarker() {
   };
 
   try {
-    return await HandLandmarker.createFromOptions(vision, options);
+    const landmarker = await HandLandmarker.createFromOptions(vision, options);
+    state.activeDelegate = "GPU";
+    return landmarker;
   } catch (gpuError) {
     console.warn("GPU delegate unavailable, falling back to CPU:", gpuError);
+    state.activeDelegate = "CPU";
     return HandLandmarker.createFromOptions(vision, {
       ...options,
       baseOptions: {
@@ -1383,6 +1790,10 @@ function setPointerAction(action) {
 
 function updatePointerHint() {
   if (state.mode !== "pointer") {
+    pointerHint.classList.add("hidden");
+    return;
+  }
+  if (state.isEraseMode) {
     pointerHint.classList.add("hidden");
     return;
   }
@@ -1437,7 +1848,38 @@ function getActiveVideoSize() {
 }
 
 async function handlePointerDown(event) {
-  if (state.mode !== "pointer") return;
+  if (state.mode !== "pointer" && !state.isEraseMode) return;
+
+  // Erase mode: click/tap removes ONLY the nearest string — never draws, resizes, or plays!
+  if (state.isEraseMode && state.playMode !== "jam") {
+    const pt = getCanvasPoint(event);
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    const videoSize = getActiveVideoSize();
+    const maxDistPx =
+      event.pointerType === "touch" ? ERASE_HIT_RADIUS_TOUCH_PX : ERASE_HIT_RADIUS_PX;
+    const hit = findNearestStringForErase({
+      point: pt,
+      strings: getActiveStringsList(),
+      width,
+      height,
+      videoSize,
+      maxDistPx,
+    });
+    if (hit) {
+      const result = eraseStringAt(getActiveStringsList(), getActiveUndoStack(), hit.string.id);
+      state.hoverEraseStringId = null;
+      canvas.classList.remove("is-erase-hover");
+      if (result) {
+        const label = result.string.chordName || getChordById(result.string.chordId).name;
+        setMessage(`Erased ${label} — click Undo to restore`);
+        updateActionButtons();
+        updatePointerHint();
+        updateDebugUI();
+      }
+    }
+    return;
+  }
 
   try {
     await audio.init();
@@ -1445,7 +1887,11 @@ async function handlePointerDown(event) {
     // Non-fatal.
   }
 
-  canvas.setPointerCapture?.(event.pointerId);
+  try {
+    canvas.setPointerCapture?.(event.pointerId);
+  } catch {
+    // Ignore when pointerId is synthetic or already released.
+  }
   const pt = getCanvasPoint(event);
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -1519,13 +1965,28 @@ async function handlePointerDown(event) {
 }
 
 function handlePointerMove(event) {
-  if (state.mode !== "pointer") return;
+  if (state.mode !== "pointer" && !state.isEraseMode) return;
   const pt = getCanvasPoint(event);
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   const videoSize = getActiveVideoSize();
   const prev = state.pointerPos;
   state.pointerPos = pt;
+
+  // Erase mode: highlight ONLY the single nearest string under cursor (no draw, resize, or pluck).
+  if (state.isEraseMode && state.playMode !== "jam") {
+    const hit = findNearestStringForErase({
+      point: pt,
+      strings: getActiveStringsList(),
+      width,
+      height,
+      videoSize,
+      maxDistPx: ERASE_HIT_RADIUS_PX,
+    });
+    state.hoverEraseStringId = hit ? hit.string.id : null;
+    canvas.classList.toggle("is-erase-hover", Boolean(hit));
+    return;
+  }
 
   if (state.activePointerId !== event.pointerId) {
     // Update endpoint hover highlight when moving cursor without pressing.
@@ -1605,6 +2066,7 @@ function handlePointerMove(event) {
 }
 
 function handlePointerUp(event) {
+  if (state.isEraseMode) return;
   if (state.mode !== "pointer" || state.activePointerId !== event.pointerId) return;
 
   const pt = getCanvasPoint(event);
@@ -1677,23 +2139,24 @@ function lockDraftRibbon(nowMs) {
       graceMs: state.mode === "pointer" ? 80 : 160,
     });
     state.freeNoteStrings.push(locked);
+    recordDrawAction(state.freeNoteUndoStack, locked.id);
     setMessage(`Placed note ${note.name}`);
   } else if (state.draftString.chord) {
     const chord = state.draftString.chord;
-    state.freeChordStrings.push(
-      createLockedString({
-        id: state.nextStringId++,
-        startNorm: state.draftString.startNorm,
-        endNorm: state.draftString.endNorm,
-        lengthRatio: state.draftString.lengthRatio,
-        chord,
-        accent: state.draftString.accent,
-        isSingleNote: false,
-        isExactNote: false,
-        nowMs,
-        graceMs: state.mode === "pointer" ? 80 : 160,
-      })
-    );
+    const locked = createLockedString({
+      id: state.nextStringId++,
+      startNorm: state.draftString.startNorm,
+      endNorm: state.draftString.endNorm,
+      lengthRatio: state.draftString.lengthRatio,
+      chord,
+      accent: state.draftString.accent,
+      isSingleNote: false,
+      isExactNote: false,
+      nowMs,
+      graceMs: state.mode === "pointer" ? 80 : 160,
+    });
+    state.freeChordStrings.push(locked);
+    recordDrawAction(state.freeChordUndoStack, locked.id);
     setMessage(`Placed ${chord.name}`);
   }
 }
@@ -1735,6 +2198,7 @@ function updateResizeTipUI() {
     state.mode !== "idle" &&
     state.playMode !== "jam" &&
     !state.isPerformanceMode &&
+    !state.isEraseMode &&
     getActiveStringsList().length > 0 &&
     !state.isDrawing &&
     (Boolean(state.hoverEndpoint) || Boolean(state.activeResize) || state.mode === "camera");
@@ -1754,7 +2218,8 @@ function handlePointerLeave() {
   if (state.activePointerId === null) {
     state.pointerPos = null;
     state.hoverEndpoint = null;
-    canvas.classList.remove("is-grab-cursor");
+    state.hoverEraseStringId = null;
+    canvas.classList.remove("is-grab-cursor", "is-erase-hover");
     updateResizeTipUI();
   }
 }
@@ -1788,8 +2253,12 @@ function handleKeyDown(event) {
   if (key === "p" && state.mode !== "idle") {
     setPerformanceMode(!state.isPerformanceMode);
   } else if (key === "escape") {
-    if (state.isPerformanceMode && !document.fullscreenElement) {
+    if (state.isEraseMode) {
+      setEraseMode(false);
+    } else if (state.isPerformanceMode && !document.fullscreenElement) {
       setPerformanceMode(false);
+    } else if (!soundPickerPanel.classList.contains("hidden")) {
+      toggleSoundPicker(false);
     } else if (!settingsDrawer.classList.contains("hidden")) {
       toggleDrawer(false);
     }
@@ -1798,6 +2267,9 @@ function handleKeyDown(event) {
 
 function setPerformanceMode(enabled) {
   state.isPerformanceMode = enabled;
+  if (enabled && state.isEraseMode) {
+    setEraseMode(false);
+  }
   appShell.classList.toggle("is-performance", enabled);
   perfBtn.setAttribute("aria-pressed", String(enabled));
   perfBtn.classList.toggle("is-active", enabled);
@@ -1994,6 +2466,7 @@ function handleToggleDebug() {
   debugPanel.classList.toggle("hidden", !willShow);
   debugBtn.classList.toggle("is-active", willShow);
   debugBtn.setAttribute("aria-pressed", String(willShow));
+  if (willShow) updateDebugUI();
 }
 
 async function handleToggleFullscreen() {
@@ -2017,12 +2490,12 @@ function handleFullscreenChange() {
 
 function handleUndoLast() {
   if (state.playMode === "jam") return;
-  const list = getActiveStringsList();
-  if (list.length === 0) return;
-  const removed = list.pop();
-  const label = removed.chordName || getChordById(removed.chordId).name;
-  setMessage(`Removed ${label}`);
+  const result = undoFreeDrawAction(getActiveStringsList(), getActiveUndoStack());
+  if (!result) return;
+  const label = result.string.chordName || getChordById(result.string.chordId).name;
+  setMessage(result.type === "restored" ? `Restored ${label}` : `Removed ${label}`);
   updateActionButtons();
+  updateResizeTipUI();
   updatePointerHint();
   updateDebugUI();
 }
@@ -2033,9 +2506,16 @@ function handleClearAll() {
   state.draftString = null;
   state.hoverEndpoint = null;
   state.activeResize = null;
+  state.hoverEraseStringId = null;
+  setEraseMode(false);
   canvas.classList.remove("is-grab-cursor", "is-grabbing-cursor");
-  if (state.playMode === "notes") state.freeNoteStrings = [];
-  else state.freeChordStrings = [];
+  if (state.playMode === "notes") {
+    state.freeNoteStrings = [];
+    state.freeNoteUndoStack = [];
+  } else {
+    state.freeChordStrings = [];
+    state.freeChordUndoStack = [];
+  }
   state.ripples = [];
   state.sparks = [];
   state.recentChords = [];
@@ -2050,7 +2530,9 @@ function handleClearAll() {
 function updateActionButtons() {
   const list = getActiveStringsList();
   const hasStrings = list.length > 0;
-  undoBtn.disabled = !hasStrings;
+  const hasUndo = state.playMode !== "jam" && (hasStrings || getActiveUndoStack().length > 0);
+  undoBtn.disabled = !hasUndo;
+  eraseBtn.disabled = !hasStrings && !state.isEraseMode;
   clearBtn.disabled = !hasStrings;
 }
 
@@ -2061,6 +2543,90 @@ function syncCanvasSize() {
   canvas.width = Math.round(rect.width * dpr);
   canvas.height = Math.round(rect.height * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ribbonGradientCache.clear();
+  positionEraseHintBar();
+}
+
+function pushSample(arr, value, maxLen) {
+  arr.push(value);
+  if (arr.length > maxLen) arr.shift();
+}
+
+function computePerfStats() {
+  const ft = state.perf.frameTimesMs;
+  const dt = state.perf.detectTimesMs;
+  const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
+  const p95 = (arr) => {
+    if (!arr.length) return 0;
+    const sorted = [...arr].sort((a, b) => a - b);
+    return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+  };
+  const frameAvgMs = avg(ft);
+  const fps = frameAvgMs > 0 ? Math.min(240, 1000 / frameAvgMs) : 0;
+  const audioInfo = audio.getLatencyInfo();
+  return {
+    mode: state.mode,
+    playMode: state.playMode,
+    isEraseMode: state.isEraseMode,
+    hoverEraseStringId: state.hoverEraseStringId,
+    activeRibbons: getActiveStringsList().map((s, idx) => ({
+      index: idx,
+      id: s.id,
+      name: s.chordName || getChordById(s.chordId).name,
+      startNorm: s.startNorm ? { ...s.startNorm } : null,
+      endNorm: s.endNorm ? { ...s.endNorm } : null,
+      midi: s.notes && s.notes[0] ? s.notes[0].midi : null,
+    })),
+    delegate: state.activeDelegate,
+    fps: Number(fps.toFixed(1)),
+    frameAvgMs: Number(frameAvgMs.toFixed(2)),
+    frameP95Ms: Number(p95(ft).toFixed(2)),
+    frameMaxMs: Number((ft.length ? Math.max(...ft) : 0).toFixed(2)),
+    detectAvgMs: Number(avg(dt).toFixed(2)),
+    detectMaxMs: Number((dt.length ? Math.max(...dt) : 0).toFixed(2)),
+    skippedVideoFrames: state.perf.skippedVideoFrames,
+    lastPluckToAudioMs: Number(state.perf.lastPluckToAudioMs.toFixed(3)),
+    videoSize: { width: video.videoWidth || 0, height: video.videoHeight || 0 },
+    trackSize: {
+      width: trackCanvas.width || video.videoWidth || 0,
+      height: trackCanvas.height || video.videoHeight || 0,
+    },
+    canvasSize: {
+      cssWidth: canvas.clientWidth,
+      cssHeight: canvas.clientHeight,
+      backingWidth: canvas.width,
+      backingHeight: canvas.height,
+      dpr: window.devicePixelRatio || 1,
+    },
+    audio: audioInfo,
+  };
+}
+
+if (typeof window !== "undefined") {
+  window.getAirChordsPerf = computePerfStats;
+}
+
+function getCachedRibbonGradient(accent, endColor, start, end) {
+  const key = `${accent.color}|${endColor}|${Math.round(start.x)}|${Math.round(start.y)}|${Math.round(end.x)}|${Math.round(end.y)}`;
+  let grad = ribbonGradientCache.get(key);
+  if (!grad) {
+    if (ribbonGradientCache.size > 48) ribbonGradientCache.clear();
+    grad = ctx.createLinearGradient(start.x, start.y, end.x, end.y);
+    grad.addColorStop(0, accent.color);
+    grad.addColorStop(1, endColor);
+    ribbonGradientCache.set(key, grad);
+  }
+  return grad;
+}
+
+function getCachedLabelWidth(label) {
+  let w = labelWidthCache.get(label);
+  if (w === undefined) {
+    if (labelWidthCache.size > 256) labelWidthCache.clear();
+    w = ctx.measureText(label).width;
+    labelWidthCache.set(label, w);
+  }
+  return w;
 }
 
 function easeOutCubic(t) {
@@ -2068,9 +2634,18 @@ function easeOutCubic(t) {
 }
 
 function loop(nowMs) {
+  if (state.perf.lastRafMs > 0) {
+    const dt = nowMs - state.perf.lastRafMs;
+    if (dt > 0 && dt < 500) {
+      pushSample(state.perf.frameTimesMs, dt, PERF_FRAME_WINDOW);
+    }
+  }
+  state.perf.lastRafMs = nowMs;
+
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   const videoSize = getActiveVideoSize();
+  const coverTransform = getCoverTransform(width, height, videoSize);
   ctx.clearRect(0, 0, width, height);
 
   if (state.mode === "camera") {
@@ -2081,7 +2656,7 @@ function loop(nowMs) {
         fingertips: t.fingertipNorms.map((tip) => ({
           key: tip.key,
           index: tip.index,
-          point: landmarkToCanvas(tip.norm, width, height, true, videoSize),
+          point: landmarkToCanvasWithTransform(tip.norm, coverTransform, width, true),
         })),
       }));
       state.handsCount = 0;
@@ -2093,16 +2668,47 @@ function loop(nowMs) {
       }
       palmSwipeDetector.reset();
     } else if (video.readyState >= 2 && state.handLandmarker) {
-      if (video.currentTime !== state.lastVideoTime) {
+      const hasRvfc = typeof video.requestVideoFrameCallback === "function";
+      const hasNewFrame = hasRvfc
+        ? state.latestVideoFrameSeq > state.processedVideoFrameSeq
+        : video.currentTime !== state.lastVideoTime;
+
+      if (hasNewFrame && !state.trackingBusy && nowMs >= state.nextAllowedDetectMs) {
+        if (hasRvfc) {
+          const missed = state.latestVideoFrameSeq - state.processedVideoFrameSeq - 1;
+          if (missed > 0) state.perf.skippedVideoFrames += missed;
+          state.processedVideoFrameSeq = state.latestVideoFrameSeq;
+        }
         state.lastVideoTime = video.currentTime;
-        const result = state.handLandmarker.detectForVideo(video, nowMs);
+        state.trackingBusy = true;
+
+        const detectSource = prepareTrackingFrame();
+        const detectTs = Math.max(
+          state.lastDetectTimestampMs + 1,
+          Math.round(hasRvfc && state.latestVideoFrameMs ? state.latestVideoFrameMs : nowMs)
+        );
+        state.lastDetectTimestampMs = detectTs;
+
+        const t0 = performance.now();
+        const result = state.handLandmarker.detectForVideo(detectSource, detectTs);
+        const detectMs = performance.now() - t0;
+        state.perf.lastDetectMs = detectMs;
+        pushSample(state.perf.detectTimesMs, detectMs, PERF_DETECT_WINDOW);
+        state.trackingBusy = false;
+
+        // If inference exceeded one frame budget, yield briefly before the next
+        // capture so rendering, clicks, and audio scheduling stay responsive.
+        state.nextAllowedDetectMs =
+          detectMs > 28 ? nowMs + Math.min(24, detectMs * 0.45) : 0;
+
         processHands(
           result.landmarks || [],
           result.handednesses || [],
           width,
           height,
           nowMs,
-          videoSize
+          videoSize,
+          coverTransform
         );
       }
     }
@@ -2110,8 +2716,9 @@ function loop(nowMs) {
     updateSwipeStatusBadge("idle");
   }
 
-  drawAllRibbons(nowMs, width, height, videoSize);
-  drawRipplesAndSparks(nowMs, width, height, videoSize);
+  ctx.font = RIBBON_FONT;
+  drawAllRibbons(nowMs, width, height, videoSize, coverTransform);
+  drawRipplesAndSparks(nowMs, width, coverTransform);
 
   if (state.mode === "camera") {
     drawAllFingertipMarkers();
@@ -2123,7 +2730,8 @@ function loop(nowMs) {
     );
   }
 
-  if (!debugPanel.classList.contains("hidden")) {
+  if (!debugPanel.classList.contains("hidden") && nowMs - state.lastDebugRefreshMs >= 160) {
+    state.lastDebugRefreshMs = nowMs;
     updateDebugUI();
   }
   if (!state.hasFirstPluckCompleted || state.firstPlayPhase === "celebrate") {
@@ -2132,23 +2740,23 @@ function loop(nowMs) {
   requestAnimationFrame(loop);
 }
 
-function projectTrackedHands(trackedList, width, height, videoSize) {
+function projectTrackedHands(trackedList, width, coverTransform) {
   return trackedList.map((track) => ({
     ...track,
-    palm: landmarkToCanvas(track.palmNorm, width, height, true, videoSize),
-    indexTip: landmarkToCanvas(track.indexNorm, width, height, true, videoSize),
+    palm: landmarkToCanvasWithTransform(track.palmNorm, coverTransform, width, true),
+    indexTip: landmarkToCanvasWithTransform(track.indexNorm, coverTransform, width, true),
     prevIndexTip: track.prevIndexNorm
-      ? landmarkToCanvas(track.prevIndexNorm, width, height, true, videoSize)
+      ? landmarkToCanvasWithTransform(track.prevIndexNorm, coverTransform, width, true)
       : null,
     fingertips: track.fingertipNorms.map((tip) => ({
       key: tip.key,
       index: tip.index,
-      point: landmarkToCanvas(tip.norm, width, height, true, videoSize),
+      point: landmarkToCanvasWithTransform(tip.norm, coverTransform, width, true),
     })),
   }));
 }
 
-function processHands(detectedHands, handednesses, width, height, nowMs, videoSize) {
+function processHands(detectedHands, handednesses, width, height, nowMs, videoSize, coverTransform) {
   const smoothed = handTracker.update({
     detectedHands,
     handednesses,
@@ -2159,7 +2767,7 @@ function processHands(detectedHands, handednesses, width, height, nowMs, videoSi
 
   // Render tracks include smoothly fading occluded hands; gesture tracks only
   // include currently present hands that are not in a jump/reacquire guard.
-  const allTracks = projectTrackedHands(smoothed, width, height, videoSize);
+  const allTracks = projectTrackedHands(smoothed, width, coverTransform);
   const tracks = allTracks.filter((t) => t.isPresent);
   const gestureTracks = tracks.filter((t) => !t.jumpSuppressed);
 
@@ -2196,6 +2804,13 @@ function processHands(detectedHands, handednesses, width, height, nowMs, videoSi
   }
 
   // Free-draw Chords / Free-draw Notes modes (one-hand resize OR two-hand pinch-to-draw)
+  // Hand tracking never deletes, draws, resizes, or plays while Erase is on.
+  if (state.isEraseMode) {
+    state.hoverEndpoint = null;
+    state.prevTracks = allTracks;
+    return;
+  }
+
   const activeStrings = getActiveStringsList();
 
   // 1. Continue an active camera endpoint resize (uses smoothed pinchNorm; keeps
@@ -2341,6 +2956,7 @@ function processHands(detectedHands, handednesses, width, height, nowMs, videoSi
 }
 
 function triggerCrossingPlucks(prevPos, currPos, nowMs, width, height, videoSize) {
+  const tStart = performance.now();
   const hits = evaluateSwipeAcrossStrings({
     prevPos,
     currPos,
@@ -2353,11 +2969,11 @@ function triggerCrossingPlucks(prevPos, currPos, nowMs, width, height, videoSize
   });
 
   for (const hit of hits) {
-    playRibbon(hit.string, hit.point, hit.touchT, hit.speedPx, nowMs, width, height, videoSize);
+    playRibbon(hit.string, hit.point, hit.touchT, hit.speedPx, nowMs, width, height, videoSize, tStart);
   }
 }
 
-function playRibbon(str, point, touchT, speedPx, nowMs, width, height, videoSize) {
+function playRibbon(str, point, touchT, speedPx, nowMs, width, height, videoSize, detectStartMs = null) {
   str.lastPluckMs = nowMs;
   str.vibrationStartMs = nowMs;
   str.vibrationTouchT = touchT;
@@ -2375,6 +2991,10 @@ function playRibbon(str, point, touchT, speedPx, nowMs, width, height, videoSize
       : str.chordId;
     const played = audio.playChord(chordPayload, velocity);
     playedName = played.name;
+  }
+
+  if (detectStartMs !== null) {
+    state.perf.lastPluckToAudioMs = performance.now() - detectStartMs;
   }
 
   const accent = str.accent || getStringAccent(0);
@@ -2405,7 +3025,18 @@ function playRibbon(str, point, touchT, speedPx, nowMs, width, height, videoSize
   triggerFirstPluckCelebration(str, playedName, nowMs);
 }
 
-function drawAllRibbons(nowMs, canvasWidth, canvasHeight, videoSize) {
+function resolveLinePixelsFast(line, width, coverTransform) {
+  if (line.startNorm && line.endNorm) {
+    return {
+      start: landmarkToCanvasWithTransform(line.startNorm, coverTransform, width, true),
+      end: landmarkToCanvasWithTransform(line.endNorm, coverTransform, width, true),
+    };
+  }
+  return { start: line.start, end: line.end };
+}
+
+function drawAllRibbons(nowMs, canvasWidth, canvasHeight, videoSize, coverTransform) {
+  const coachId = getCoachHighlightStringId();
   if (state.playMode === "jam") {
     const transitionAge = nowMs - state.bankTransitionStartMs;
     if (state.outgoingJamStrings && transitionAge >= 0 && transitionAge < BANK_SLIDE_DURATION_MS) {
@@ -2413,39 +3044,36 @@ function drawAllRibbons(nowMs, canvasWidth, canvasHeight, videoSize) {
       const outOffsetX = canvasWidth * eased;
       const inOffsetX = -canvasWidth * (1 - eased);
 
-      ctx.save();
       ctx.globalAlpha = 1 - eased;
       for (const str of state.outgoingJamStrings) {
-        drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, videoSize, false, outOffsetX);
+        drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, coverTransform, false, outOffsetX, coachId);
       }
-      ctx.restore();
 
-      ctx.save();
       ctx.globalAlpha = Math.min(1, eased * 1.15);
       for (const str of state.jamStrings) {
-        drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, videoSize, false, inOffsetX);
+        drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, coverTransform, false, inOffsetX, coachId);
       }
-      ctx.restore();
+      ctx.globalAlpha = 1;
       return;
     }
 
     state.outgoingJamStrings = null;
     for (const str of state.jamStrings) {
-      drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, videoSize, false, 0);
+      drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, coverTransform, false, 0, coachId);
     }
     return;
   }
 
   for (const str of getActiveStringsList()) {
-    drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, videoSize, false, 0);
+    drawChordRibbon(str, nowMs, canvasWidth, canvasHeight, coverTransform, false, 0, coachId);
   }
   if (state.isDrawing && state.draftString) {
-    drawChordRibbon(state.draftString, nowMs, canvasWidth, canvasHeight, videoSize, true, 0);
+    drawChordRibbon(state.draftString, nowMs, canvasWidth, canvasHeight, coverTransform, true, 0, coachId);
   }
 }
 
-function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDraft, xOffsetPx = 0) {
-  const raw = resolveStringPixels(line, canvasWidth, canvasHeight, videoSize);
+function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, coverTransform, isDraft, xOffsetPx = 0, coachId = null) {
+  const raw = resolveLinePixelsFast(line, canvasWidth, coverTransform);
   const start = { x: raw.start.x + xOffsetPx, y: raw.start.y };
   const end = { x: raw.end.x + xOffsetPx, y: raw.end.y };
   const dx = end.x - start.x;
@@ -2458,52 +3086,48 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
     : line.chordName || getChordById(line.chordId).name;
   const accent = line.accent || getStringAccent(0);
   const endColor = accent.colorEnd || accent.color;
-
-  const nx = -dy / len;
-  const ny = dx / len;
+  const outerAlpha = ctx.globalAlpha;
 
   let waveOffset = 0;
   let touchT = 0.5;
   let ringIntensity = 0;
+  let vibAge = -1;
   if (!isDraft) {
-    const age = nowMs - (line.vibrationStartMs ?? -Infinity);
-    if (age >= 0 && age < VIBRATION_DURATION_MS) {
-      const progress = age / VIBRATION_DURATION_MS;
+    vibAge = nowMs - (line.vibrationStartMs ?? -Infinity);
+    if (vibAge >= 0 && vibAge < VIBRATION_DURATION_MS) {
+      const progress = vibAge / VIBRATION_DURATION_MS;
       const decay = Math.exp(-progress * 3.5);
-      waveOffset = Math.sin(age * 0.088) * (line.vibrationStrength || 18) * decay;
+      waveOffset = Math.sin(vibAge * 0.088) * (line.vibrationStrength || 18) * decay;
       touchT = line.vibrationTouchT ?? 0.5;
       ringIntensity = decay;
     }
   }
 
-  const segments = 42;
-  const spine = [];
-  for (let i = 0; i <= segments; i++) {
-    const t = i / segments;
-    const pluckShape = t <= touchT ? t / touchT : (1 - t) / (1 - touchT);
-    const envelope = 0.4 * Math.sin(Math.PI * t) + 0.6 * pluckShape;
-    const disp = waveOffset * envelope;
-    spine.push({
-      t,
-      x: start.x + dx * t + nx * disp,
-      y: start.y + dy * t + ny * disp,
-    });
-  }
-
-  ctx.save();
-
   // Highlight target string softly behind the ribbon until first pluck; flash brightly on first pluck.
-  const isCoachTarget = !isDraft && line.id === getCoachHighlightStringId();
+  const isCoachTarget = !isDraft && line.id === coachId;
   const flashAge =
     !isDraft && line.id === state.firstPluckFlashStringId
       ? nowMs - state.firstPluckFlashStartMs
       : Infinity;
   const isFirstFlash = flashAge >= 0 && flashAge < 540;
-  const outerAlpha = ctx.globalAlpha;
+
+  // Highlight hovered string in rose-red while Erase mode is active on desktop.
+  const isEraseHover =
+    !isDraft && state.isEraseMode && state.playMode !== "jam" && line.id === state.hoverEraseStringId;
+
+  if (isEraseHover) {
+    ctx.globalAlpha = outerAlpha * 0.42;
+    ctx.strokeStyle = "#fb7185";
+    ctx.lineWidth = 24;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+  }
 
   if (isCoachTarget) {
     const pulse = 0.24 + 0.14 * Math.sin(nowMs * 0.006);
-    ctx.save();
     ctx.globalAlpha = outerAlpha * pulse;
     ctx.strokeStyle = "#fde047";
     ctx.lineWidth = 22;
@@ -2512,12 +3136,10 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
     ctx.moveTo(start.x, start.y);
     ctx.lineTo(end.x, end.y);
     ctx.stroke();
-    ctx.restore();
   }
 
   if (isFirstFlash) {
     const flashAlpha = (1 - flashAge / 540) * 0.78;
-    ctx.save();
     ctx.globalAlpha = outerAlpha * flashAlpha;
     ctx.strokeStyle = "#fef9c3";
     ctx.lineWidth = 22 * (1 - flashAge / 540) + 8;
@@ -2526,78 +3148,104 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
     ctx.moveTo(start.x, start.y);
     ctx.lineTo(end.x, end.y);
     ctx.stroke();
-    ctx.restore();
   }
 
-  const ribbonGrad = ctx.createLinearGradient(start.x, start.y, end.x, end.y);
-  ribbonGrad.addColorStop(0, accent.color);
-  ribbonGrad.addColorStop(1, endColor);
+  const ribbonGrad = getCachedRibbonGradient(accent, endColor, start, end);
+  const isFlat = Math.abs(waveOffset) < 0.08;
 
-  const baseHalfWidth = isDraft ? 5.5 : 6.6 + ringIntensity * 3.4;
-  ctx.beginPath();
-  for (let i = 0; i < spine.length; i++) {
-    const p = spine[i];
-    const hw = 1.6 + Math.sin(Math.PI * p.t) * baseHalfWidth;
-    if (i === 0) ctx.moveTo(p.x + nx * hw, p.y + ny * hw);
-    else ctx.lineTo(p.x + nx * hw, p.y + ny * hw);
-  }
-  for (let i = spine.length - 1; i >= 0; i--) {
-    const p = spine[i];
-    const hw = 1.6 + Math.sin(Math.PI * p.t) * baseHalfWidth;
-    ctx.lineTo(p.x - nx * hw, p.y - ny * hw);
-  }
-  ctx.closePath();
+  if (isFlat) {
+    // Zero-allocation fast path for straight idle/draft ribbons.
+    ctx.lineCap = "round";
+    ctx.globalAlpha = outerAlpha * (isDraft ? 0.24 : 0.26);
+    ctx.strokeStyle = accent.color;
+    ctx.lineWidth = isDraft ? 14 : 16;
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
 
-  const prevAlpha = ctx.globalAlpha;
+    ctx.globalAlpha = outerAlpha * (isDraft ? 0.72 : 0.84);
+    ctx.strokeStyle = ribbonGrad;
+    ctx.lineWidth = isDraft ? 7 : 8;
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
 
-  // Layered translucent ribbon glow (avoids slow Canvas shadowBlur Gaussian passes).
-  ctx.fillStyle = "rgba(4, 9, 22, 0.32)";
-  ctx.shadowBlur = 0;
-  ctx.fill();
+    ctx.globalAlpha = outerAlpha * 0.96;
+    ctx.strokeStyle = "#fffdf7";
+    ctx.lineWidth = isDraft ? 1.8 : 2;
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+  } else {
+    // Zero-allocation vibrating ribbon spine using preallocated typed arrays.
+    const nx = -dy / len;
+    const ny = dx / len;
+    for (let i = 0; i <= VIBRATION_SEGMENTS; i++) {
+      const t = i / VIBRATION_SEGMENTS;
+      const pluckShape = t <= touchT ? t / touchT : (1 - t) / (1 - touchT);
+      const envelope = 0.4 * Math.sin(Math.PI * t) + 0.6 * pluckShape;
+      const disp = waveOffset * envelope;
+      spineScratchX[i] = start.x + dx * t + nx * disp;
+      spineScratchY[i] = start.y + dy * t + ny * disp;
+    }
 
-  ctx.globalAlpha = prevAlpha * (isDraft ? 0.24 : 0.28 + ringIntensity * 0.14);
-  ctx.strokeStyle = accent.color;
-  ctx.lineWidth = isDraft ? 10 : 12 + ringIntensity * 4;
-  ctx.lineJoin = "round";
-  ctx.stroke();
+    const baseHalfWidth = 6.6 + ringIntensity * 3.4;
+    ctx.beginPath();
+    for (let i = 0; i <= VIBRATION_SEGMENTS; i++) {
+      const t = i / VIBRATION_SEGMENTS;
+      const hw = 1.6 + Math.sin(Math.PI * t) * baseHalfWidth;
+      if (i === 0) ctx.moveTo(spineScratchX[i] + nx * hw, spineScratchY[i] + ny * hw);
+      else ctx.lineTo(spineScratchX[i] + nx * hw, spineScratchY[i] + ny * hw);
+    }
+    for (let i = VIBRATION_SEGMENTS; i >= 0; i--) {
+      const t = i / VIBRATION_SEGMENTS;
+      const hw = 1.6 + Math.sin(Math.PI * t) * baseHalfWidth;
+      ctx.lineTo(spineScratchX[i] - nx * hw, spineScratchY[i] - ny * hw);
+    }
+    ctx.closePath();
 
-  ctx.globalAlpha = prevAlpha * (isDraft ? 0.68 : 0.78 + ringIntensity * 0.18);
-  ctx.fillStyle = ribbonGrad;
-  ctx.fill();
+    ctx.globalAlpha = outerAlpha * (0.28 + ringIntensity * 0.14);
+    ctx.strokeStyle = accent.color;
+    ctx.lineWidth = 12 + ringIntensity * 4;
+    ctx.lineJoin = "round";
+    ctx.stroke();
 
-  ctx.globalAlpha = prevAlpha * 0.96;
-  ctx.beginPath();
-  for (let i = 0; i < spine.length; i++) {
-    const p = spine[i];
-    if (i === 0) ctx.moveTo(p.x, p.y);
-    else ctx.lineTo(p.x, p.y);
-  }
-  ctx.strokeStyle = "#fffdf7";
-  ctx.lineWidth = isDraft ? 1.8 : 2 + ringIntensity * 0.9;
-  ctx.lineCap = "round";
-  ctx.stroke();
+    ctx.globalAlpha = outerAlpha * (0.78 + ringIntensity * 0.18);
+    ctx.fillStyle = ribbonGrad;
+    ctx.fill();
 
-  if (!isDraft) {
-    const age = nowMs - (line.vibrationStartMs ?? -Infinity);
-    if (age >= 0 && age < 480) {
-      const spread = (age / 480) * 0.6;
-      const glintAlpha = prevAlpha * (1 - age / 480) * 0.9;
-      ctx.save();
-      ctx.globalAlpha = glintAlpha;
+    ctx.globalAlpha = outerAlpha * 0.96;
+    ctx.beginPath();
+    for (let i = 0; i <= VIBRATION_SEGMENTS; i++) {
+      if (i === 0) ctx.moveTo(spineScratchX[i], spineScratchY[i]);
+      else ctx.lineTo(spineScratchX[i], spineScratchY[i]);
+    }
+    ctx.strokeStyle = "#fffdf7";
+    ctx.lineWidth = 2 + ringIntensity * 0.9;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    if (vibAge >= 0 && vibAge < 480) {
+      const spread = (vibAge / 480) * 0.6;
+      ctx.globalAlpha = outerAlpha * (1 - vibAge / 480) * 0.9;
       ctx.fillStyle = "#fffdf0";
+      const glintR = 3.8 * (1 - vibAge / 480) + 1.5;
       for (const dir of [-1, 1]) {
         const tp = touchT + dir * spread;
         if (tp >= 0 && tp <= 1) {
-          const idx = Math.min(spine.length - 1, Math.round(tp * segments));
+          const idx = Math.min(VIBRATION_SEGMENTS, Math.round(tp * VIBRATION_SEGMENTS));
           ctx.beginPath();
-          ctx.arc(spine[idx].x, spine[idx].y, 3.8 * (1 - age / 480) + 1.5, 0, Math.PI * 2);
+          ctx.arc(spineScratchX[idx], spineScratchY[idx], glintR, 0, Math.PI * 2);
           ctx.fill();
         }
       }
-      ctx.restore();
     }
   }
 
+  ctx.globalAlpha = outerAlpha;
   const endpointEntries = [
     { key: "start", pt: start },
     { key: "end", pt: end },
@@ -2616,7 +3264,6 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
       state.hoverEndpoint.endpoint === key;
 
     if (isGrabbed || isHovered) {
-      ctx.save();
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, isGrabbed ? 14 : 12, 0, Math.PI * 2);
       ctx.fillStyle = isGrabbed ? "rgba(253, 224, 71, 0.28)" : "rgba(251, 191, 36, 0.16)";
@@ -2624,7 +3271,6 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
       ctx.lineWidth = isGrabbed ? 2.4 : 1.8;
       ctx.fill();
       ctx.stroke();
-      ctx.restore();
     }
 
     ctx.beginPath();
@@ -2650,26 +3296,24 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
     : getStringLabelPosition({ start, end }, canvasWidth, canvasHeight, isDraft ? 34 : 24);
 
   const showMeter = isDraft && !line.note;
-  ctx.shadowBlur = 0;
-  ctx.font = "700 13px Inter, system-ui, sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
-  const textWidth = ctx.measureText(label).width;
+  const textWidth = getCachedLabelWidth(label);
   const meterWidth = 46;
   const pillW = Math.max(textWidth + 18, showMeter ? meterWidth + 18 : 0);
   const pillH = showMeter ? 35 : 23;
   const pillX = labelPos.x - pillW / 2;
   const pillY = labelPos.y - pillH / 2;
 
-  ctx.fillStyle = "rgba(5, 11, 24, 0.9)";
-  ctx.strokeStyle = isDraft ? "#fbbf24" : accent.color;
-  ctx.lineWidth = isDraft ? 1.4 : 1.15;
+  ctx.fillStyle = isEraseHover ? "rgba(56, 12, 26, 0.96)" : "rgba(5, 11, 24, 0.92)";
+  ctx.strokeStyle = isEraseHover ? "#fb7185" : isDraft ? "#fbbf24" : accent.color;
+  ctx.lineWidth = isEraseHover ? 2 : isDraft ? 1.4 : 1.15;
   roundRect(ctx, pillX, pillY, pillW, pillH, showMeter ? 11 : 999);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = isDraft ? "#fef3c7" : "#f8fafc";
+  ctx.fillStyle = isEraseHover ? "#ffe4e6" : isDraft ? "#fef3c7" : "#f8fafc";
   ctx.fillText(label, labelPos.x, showMeter ? labelPos.y - 5.5 : labelPos.y + 0.5);
 
   if (showMeter) {
@@ -2686,8 +3330,6 @@ function drawChordRibbon(line, nowMs, canvasWidth, canvasHeight, videoSize, isDr
       ctx.fill();
     }
   }
-
-  ctx.restore();
 }
 
 function roundRect(context, x, y, width, height, radius) {
@@ -2705,49 +3347,49 @@ function roundRect(context, x, y, width, height, radius) {
   context.closePath();
 }
 
-function drawRipplesAndSparks(nowMs, width, height, videoSize) {
-  state.ripples = state.ripples.filter((r) => nowMs - r.startMs < RIPPLE_DURATION_MS);
-  for (const r of state.ripples) {
-    const t = (nowMs - r.startMs) / RIPPLE_DURATION_MS;
-    const pt = landmarkToCanvas(r.norm, width, height, true, videoSize);
+function drawRipplesAndSparks(nowMs, width, coverTransform) {
+  if (state.ripples.length > 0) {
+    state.ripples = state.ripples.filter((r) => nowMs - r.startMs < RIPPLE_DURATION_MS);
+    for (const r of state.ripples) {
+      const t = (nowMs - r.startMs) / RIPPLE_DURATION_MS;
+      const pt = landmarkToCanvasWithTransform(r.norm, coverTransform, width, true);
 
-    ctx.save();
-    ctx.globalAlpha = (1 - t) * 0.92;
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, 8 + t * 62, 0, Math.PI * 2);
-    ctx.strokeStyle = r.color || "#38bdf8";
-    ctx.lineWidth = 2.6 * (1 - t * 0.55);
-    ctx.stroke();
-
-    const t2 = Math.max(0, t - 0.16) / 0.84;
-    if (t2 > 0) {
-      ctx.globalAlpha = (1 - t2) * 0.72;
+      ctx.globalAlpha = (1 - t) * 0.92;
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 5 + t2 * 40, 0, Math.PI * 2);
-      ctx.strokeStyle = "#fde68a";
-      ctx.lineWidth = 1.6 * (1 - t2 * 0.5);
-      ctx.shadowBlur = 0;
+      ctx.arc(pt.x, pt.y, 8 + t * 62, 0, Math.PI * 2);
+      ctx.strokeStyle = r.color || "#38bdf8";
+      ctx.lineWidth = 2.6 * (1 - t * 0.55);
       ctx.stroke();
+
+      const t2 = Math.max(0, t - 0.16) / 0.84;
+      if (t2 > 0) {
+        ctx.globalAlpha = (1 - t2) * 0.72;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 5 + t2 * 40, 0, Math.PI * 2);
+        ctx.strokeStyle = "#fde68a";
+        ctx.lineWidth = 1.6 * (1 - t2 * 0.5);
+        ctx.stroke();
+      }
     }
-    ctx.restore();
   }
 
-  state.sparks = state.sparks.filter((s) => nowMs - s.startMs < SPARK_DURATION_MS);
-  for (const s of state.sparks) {
-    const ageSec = (nowMs - s.startMs) / 1000;
-    const t = (nowMs - s.startMs) / SPARK_DURATION_MS;
-    const origin = landmarkToCanvas(s.norm, width, height, true, videoSize);
-    const x = origin.x + s.vx * ageSec;
-    const y = origin.y + s.vy * ageSec;
+  if (state.sparks.length > 0) {
+    state.sparks = state.sparks.filter((s) => nowMs - s.startMs < SPARK_DURATION_MS);
+    for (const s of state.sparks) {
+      const ageSec = (nowMs - s.startMs) / 1000;
+      const t = (nowMs - s.startMs) / SPARK_DURATION_MS;
+      const origin = landmarkToCanvasWithTransform(s.norm, coverTransform, width, true);
+      const x = origin.x + s.vx * ageSec;
+      const y = origin.y + s.vy * ageSec;
 
-    ctx.save();
-    ctx.globalAlpha = (1 - t) * 0.9;
-    ctx.beginPath();
-    ctx.arc(x, y, 2.4 * (1 - t * 0.5), 0, Math.PI * 2);
-    ctx.fillStyle = s.color;
-    ctx.fill();
-    ctx.restore();
+      ctx.globalAlpha = (1 - t) * 0.9;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.4 * (1 - t * 0.5), 0, Math.PI * 2);
+      ctx.fillStyle = s.color;
+      ctx.fill();
+    }
   }
+  ctx.globalAlpha = 1;
 }
 
 function drawAllFingertipMarkers() {
@@ -2827,7 +3469,12 @@ function updateDebugUI() {
     state.playMode === "jam" ? "Jam" : state.playMode === "notes" ? "Notes" : "Chords";
   debugModeValueEl.textContent =
     state.mode === "idle" ? "Idle" : `${state.mode === "camera" ? "Cam" : "Touch"} · ${playLabel}`;
-  debugBankValueEl.textContent = state.playMode === "jam" ? state.jam.activeBank : "—";
+  debugBankValueEl.textContent =
+    state.playMode === "jam"
+      ? state.previewPresetId
+        ? `Preview`
+        : state.jam.activeBank
+      : "—";
   handsCountEl.textContent = String(status.handsCount);
   fingertipsCountEl.textContent = String(status.fingertipsCount);
   stringsCountEl.textContent = String(status.stringsCount);
@@ -2841,6 +3488,20 @@ function updateDebugUI() {
         ? state.draftString.note.name
         : `${state.draftString.stepIndex + 1}/4 · ${state.draftString.chord.name}`
       : "—";
+
+  if (fpsValueEl && trackMsValueEl && skippedFramesValueEl && audioDelayValueEl) {
+    const perf = computePerfStats();
+    fpsValueEl.textContent = perf.fps > 0 ? `${perf.fps} (${perf.frameAvgMs}ms)` : "—";
+    trackMsValueEl.textContent =
+      state.mode === "camera" && perf.detectAvgMs > 0
+        ? `${perf.detectAvgMs} / ${perf.detectMaxMs}ms (${perf.delegate})`
+        : "—";
+    skippedFramesValueEl.textContent = String(perf.skippedVideoFrames);
+    audioDelayValueEl.textContent =
+      perf.lastPluckToAudioMs > 0
+        ? `${perf.lastPluckToAudioMs}ms (+${perf.audio.baseLatencyMs.toFixed(1)}ms buf)`
+        : "—";
+  }
 
   messageValueEl.textContent = state.statusMessage;
 }

@@ -95,6 +95,14 @@ body {
   cursor: grabbing;
 }
 
+#overlay.is-erase-cursor {
+  cursor: crosshair;
+}
+
+#overlay.is-erase-hover {
+  cursor: pointer;
+}
+
 .hidden {
   display: none !important;
 }
@@ -112,11 +120,9 @@ body {
   gap: 5px;
   padding: 5px 7px;
   border-radius: 999px;
-  background: var(--glass);
+  background: rgba(6, 13, 29, 0.9);
   border: 1px solid var(--border);
   box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
 }
 
 .toolbar-brand {
@@ -172,6 +178,43 @@ body {
   color: var(--gold-bright);
 }
 
+.tbtn-erase.is-active {
+  background: rgba(251, 113, 133, 0.22);
+  border-color: rgba(251, 113, 133, 0.78);
+  color: #ffe4e6;
+  box-shadow: 0 0 14px rgba(251, 113, 133, 0.28);
+}
+
+.erase-hint-bar {
+  position: absolute;
+  top: max(60px, calc(env(safe-area-inset-top) + 52px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 13;
+  max-width: calc(100vw - 24px);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(42, 12, 24, 0.94);
+  border: 1px solid rgba(251, 113, 133, 0.72);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  font-size: 0.79rem;
+  font-weight: 700;
+  color: #ffe4e6;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.erase-hint-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #fb7185;
+  flex: 0 0 auto;
+}
+
 /* Bottom subtle strip: Draw/Pluck mode chip + last 4 chords played */
 .bottom-hud {
   position: absolute;
@@ -192,10 +235,8 @@ body {
   display: inline-flex;
   padding: 3px;
   border-radius: 999px;
-  background: var(--glass);
+  background: rgba(6, 13, 29, 0.88);
   border: 1px solid var(--border);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   gap: 2px;
 }
 
@@ -223,10 +264,8 @@ body {
   gap: 9px;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(5, 11, 24, 0.72);
+  background: rgba(5, 11, 24, 0.86);
   border: 1px solid rgba(148, 179, 224, 0.18);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
 }
 
 .recent-label {
@@ -293,9 +332,7 @@ body {
   justify-content: center;
   gap: 14px;
   padding: 20px;
-  background: rgba(4, 9, 22, 0.56);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(4, 9, 22, 0.72);
 }
 
 .welcome-card {
@@ -660,15 +697,259 @@ body {
 .bank-switch-row {
   pointer-events: auto;
   display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 5px;
-  padding: 4px 8px 4px 11px;
-  border-radius: 999px;
-  background: var(--glass);
+  padding: 4px 8px 4px 10px;
+  border-radius: 20px;
+  background: rgba(6, 13, 29, 0.9);
   border: 1px solid var(--border);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  max-width: calc(100vw - 18px);
   transition: box-shadow 0.25s ease, border-color 0.25s ease;
+}
+
+.sound-picker-trigger {
+  appearance: none;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #e0f2fe;
+  border-radius: 999px;
+  height: 24px;
+  padding: 0 10px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.sound-picker-trigger:hover {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.72);
+}
+
+.sound-picker-trigger.is-active {
+  background: rgba(45, 212, 191, 0.22);
+  border-color: rgba(45, 212, 191, 0.78);
+  color: #ccfbf1;
+}
+
+/* Preview bar shown directly above Bank A/B while previewing a preset */
+.jam-preview-bar {
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 8px;
+  padding: 6px 10px;
+  border-radius: 16px;
+  background: rgba(8, 22, 42, 0.94);
+  border: 1px solid rgba(45, 212, 191, 0.56);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  max-width: calc(100vw - 18px);
+}
+
+.preview-pill-label,
+.picker-footer-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: #99f6e4;
+  white-space: nowrap;
+}
+
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+}
+
+.preview-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 179, 224, 0.28);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.preview-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.preview-btn.is-save {
+  border-color: rgba(251, 191, 36, 0.52);
+  background: rgba(251, 191, 36, 0.15);
+  color: var(--gold-bright);
+}
+
+.preview-btn.is-save:hover {
+  background: rgba(251, 191, 36, 0.26);
+}
+
+/* Compact "Choose a sound" popover for Six-String Jam */
+.sound-picker-panel {
+  position: absolute;
+  left: 50%;
+  bottom: max(118px, calc(env(safe-area-inset-bottom) + 114px));
+  transform: translateX(-50%);
+  width: min(448px, calc(100vw - 20px));
+  max-height: min(56dvh, 410px);
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: rgba(6, 12, 26, 0.96);
+  border: 1px solid rgba(148, 179, 224, 0.28);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.sound-picker-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 9px;
+  border-bottom: 1px solid rgba(148, 179, 224, 0.14);
+}
+
+.sound-picker-header h2 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.sound-picker-sub {
+  margin: 2px 0 0;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.sound-picker-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sound-preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sound-preset-card {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 179, 224, 0.2);
+  background: rgba(16, 29, 56, 0.78);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.sound-preset-card:hover {
+  background: rgba(25, 43, 80, 0.92);
+  border-color: rgba(148, 179, 224, 0.42);
+}
+
+.sound-preset-card.is-previewing {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(45, 212, 191, 0.78);
+}
+
+.sound-preset-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sound-preset-name {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.sound-preset-badge {
+  font-size: 0.61rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #fde68a;
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.sound-preset-card.is-previewing .sound-preset-badge {
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.18);
+  border-color: rgba(45, 212, 191, 0.55);
+}
+
+.sound-preset-chords {
+  font-size: 0.72rem;
+  color: #b4c6df;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.more-presets-btn {
+  appearance: none;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 999px;
+  border: 1px dashed rgba(148, 179, 224, 0.34);
+  background: rgba(255, 255, 255, 0.04);
+  color: #dbeafe;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.more-presets-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.sound-picker-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px 11px;
+  border-top: 1px solid rgba(45, 212, 191, 0.25);
+  background: rgba(7, 20, 38, 0.96);
+}
+
+.drawer-sound-btn {
+  margin-top: 8px;
+  width: 100%;
+  text-align: center;
+  border-color: rgba(56, 189, 248, 0.38);
+  color: #e0f2fe;
+  background: rgba(56, 189, 248, 0.12);
 }
 
 .bank-switch-row.is-switched {
@@ -912,8 +1193,6 @@ body {
   background: var(--glass-strong);
   border: 1px solid rgba(251, 191, 36, 0.45);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
 }
 
 .exact-tag {
@@ -1015,11 +1294,9 @@ body {
   z-index: 12;
   padding: 10px 12px 12px;
   border-radius: 16px;
-  background: rgba(6, 12, 26, 0.88);
+  background: rgba(6, 12, 26, 0.94);
   border: 1px solid rgba(148, 179, 224, 0.26);
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.52);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
 }
 
 .help-header {
@@ -1255,9 +1532,12 @@ body {
 }
 
 .app.is-performance .floating-toolbar,
+.app.is-performance .erase-hint-bar,
 .app.is-performance .exact-note-bar,
 .app.is-performance .first-play-coach,
 .app.is-performance .settings-drawer,
+.app.is-performance .sound-picker-panel,
+.app.is-performance .jam-preview-bar,
 .app.is-performance .debug-panel,
 .app.is-performance .help-panel,
 .app.is-performance .resize-tip,
@@ -1269,18 +1549,22 @@ body {
 /* Debug counters overlay (hidden by default) */
 .debug-panel {
   position: absolute;
+  top: max(60px, calc(env(safe-area-inset-top) + 52px));
   left: 12px;
-  bottom: 12px;
   z-index: 8;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  padding: 8px 13px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  padding: 9px 12px;
   border-radius: 12px;
-  background: rgba(4, 9, 22, 0.86);
+  background: rgba(4, 9, 22, 0.9);
   border: 1px solid rgba(148, 179, 224, 0.25);
-  backdrop-filter: blur(10px);
-  max-width: calc(100% - 24px);
+  width: 244px;
+  max-width: calc(100vw - 24px);
+}
+
+.debug-panel .debug-message {
+  grid-column: 1 / -1;
 }
 
 .debug-item {
@@ -1317,11 +1601,9 @@ body {
   display: flex;
   flex-direction: column;
   border-radius: 18px;
-  background: var(--glass-strong);
+  background: rgba(6, 12, 26, 0.96);
   border: 1px solid var(--border);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   overflow: hidden;
 }
 
@@ -1615,8 +1897,24 @@ body {
   }
 
   .tbtn {
-    padding: 7px 10px;
-    font-size: 0.75rem;
+    padding: 6px 9px;
+    font-size: 0.72rem;
+  }
+
+  .floating-toolbar {
+    width: calc(100vw - 20px);
+    flex-wrap: wrap;
+    justify-content: center;
+    border-radius: 18px;
+    gap: 4px;
+    padding: 5px 7px;
+  }
+
+  .erase-hint-bar {
+    top: max(92px, calc(env(safe-area-inset-top) + 84px));
+    font-size: 0.72rem;
+    padding: 5px 12px;
+    white-space: nowrap;
   }
 
   .welcome-overlay {
@@ -1724,6 +2022,45 @@ body {
 
   .bank-swipe-status {
     font-size: 0.64rem;
+  }
+
+  .sound-picker-panel {
+    left: 10px;
+    right: 10px;
+    bottom: max(146px, calc(env(safe-area-inset-bottom) + 140px));
+    transform: none;
+    width: auto;
+    max-height: min(46dvh, 330px);
+  }
+
+  .bank-switch-row {
+    padding: 4px 7px;
+    gap: 4px;
+    flex-wrap: nowrap;
+  }
+
+  .bank-hud-label {
+    display: none;
+  }
+
+  .bank-swipe-status {
+    font-size: 0.62rem;
+    padding: 0 2px;
+  }
+
+  .sound-picker-trigger {
+    padding: 0 9px;
+    font-size: 0.7rem;
+  }
+
+  .jam-preview-bar {
+    padding: 5px 8px;
+    gap: 5px;
+  }
+
+  .preview-btn {
+    padding: 4px 8px;
+    font-size: 0.67rem;
   }
 
   .help-panel {

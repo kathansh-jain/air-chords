@@ -40,7 +40,8 @@
           <span class="brand-dot" aria-hidden="true"></span>
           <span class="brand-title">Air Chords</span>
         </div>
-        <button id="undoBtn" class="tbtn hidden" type="button" disabled title="Undo last ribbon">Undo</button>
+        <button id="undoBtn" class="tbtn hidden" type="button" disabled title="Undo last ribbon or restore erased ribbon">Undo</button>
+        <button id="eraseBtn" class="tbtn tbtn-erase hidden" type="button" disabled aria-pressed="false" title="Erase any one ribbon">Erase</button>
         <button id="clearBtn" class="tbtn hidden" type="button" disabled title="Clear all ribbons">Clear All</button>
 
         <!-- Free Notes octave & Exact Note controls (visible only in Free Notes) -->
@@ -55,6 +56,12 @@
         <button id="helpBtn" class="tbtn tbtn-help" type="button" aria-expanded="false" aria-controls="helpPanel" title="Show tip for this mode">?</button>
         <button id="fullscreenBtn" class="tbtn" type="button" aria-pressed="false" title="Toggle fullscreen">Fullscreen</button>
       </header>
+
+      <!-- Compact banner shown while Erase toggle is active in Free Chords / Free Notes -->
+      <div class="erase-hint-bar hidden" id="eraseHintBar" role="status" aria-live="polite">
+        <span class="erase-hint-dot" aria-hidden="true"></span>
+        <span>Click or tap a string to remove it.</span>
+      </div>
 
       <!-- Compact Exact Note popover bar shown on stage in Free Notes when Exact Note is on -->
       <div class="exact-note-bar hidden" id="exactNoteBar" role="group" aria-label="Exact single note selector">
@@ -72,13 +79,25 @@
         <button id="exactUseLengthBtn" class="exact-reset-btn" type="button" title="Switch back to length-based pitch">Length mode</button>
       </div>
 
-      <!-- Subtle bottom strip showing Bank A/B switch (Jam), Draw/Pluck (free-draw), and last 4 chords -->
+      <!-- Subtle bottom strip showing Bank A/B switch (Jam), Preview actions, Draw/Pluck (free-draw), and last 4 chords -->
       <div class="bottom-hud hidden" id="bottomHud">
+        <div class="jam-preview-bar hidden" id="jamPreviewBar" role="status" aria-live="polite">
+          <span class="preview-pill-label" id="previewBarLabel">Preview: Pop Starter</span>
+          <div class="preview-actions">
+            <button id="previewSaveABtn" class="preview-btn is-save" type="button">Save to Bank A</button>
+            <button id="previewSaveBBtn" class="preview-btn is-save" type="button">Save to Bank B</button>
+            <button id="previewReturnBtn" class="preview-btn" type="button">Back to A</button>
+          </div>
+        </div>
+
         <div class="bank-switch-row hidden" id="jamBankHud" role="group" aria-label="Six-String Jam bank">
           <span class="bank-hud-label">Bank</span>
           <button id="bankABtn" class="bank-hud-btn is-active" type="button" aria-pressed="true">A</button>
           <button id="bankBBtn" class="bank-hud-btn" type="button" aria-pressed="false">B</button>
-          <span class="bank-swipe-status" id="bankSwipeStatus" aria-live="polite">Swipe →</span>
+          <button id="soundPickerBtn" class="sound-picker-trigger" type="button" aria-expanded="false" aria-controls="soundPickerPanel">
+            Choose a sound
+          </button>
+          <span class="bank-swipe-status" id="bankSwipeStatus" aria-live="polite">Open palm →</span>
         </div>
 
         <div class="pointer-mode-toggle hidden" id="pointerModeToggle" role="group" aria-label="Mouse or touch action">
@@ -107,6 +126,36 @@
         <span class="coach-dot" id="coachDot" aria-hidden="true"></span>
         <span class="coach-text" id="coachText">Starting camera…</span>
       </div>
+
+      <!-- Compact "Choose a sound" popover for Six-String Jam (preview bank, never overwrites A/B) -->
+      <aside class="sound-picker-panel hidden" id="soundPickerPanel" aria-label="Choose a sound preset">
+        <div class="sound-picker-header">
+          <div>
+            <h2>Choose a sound</h2>
+            <p class="sound-picker-sub">Preview 6 playable chords without overwriting Bank A or B.</p>
+          </div>
+          <button id="closeSoundPickerBtn" class="icon-close" type="button" aria-label="Close preset picker">×</button>
+        </div>
+
+        <div class="sound-picker-body">
+          <div class="sound-preset-list" id="featuredPresetsEl"></div>
+
+          <button id="morePresetsToggleBtn" class="more-presets-btn" type="button" aria-expanded="false" aria-controls="morePresetsEl">
+            More presets (8) ▾
+          </button>
+
+          <div class="sound-preset-list sound-preset-more hidden" id="morePresetsEl"></div>
+        </div>
+
+        <div class="sound-picker-footer hidden" id="soundPickerFooter">
+          <span class="picker-footer-label" id="pickerFooterLabel">Previewing</span>
+          <div class="preview-actions">
+            <button id="pickerSaveABtn" class="preview-btn is-save" type="button">Save to Bank A</button>
+            <button id="pickerSaveBBtn" class="preview-btn is-save" type="button">Save to Bank B</button>
+            <button id="pickerReturnBtn" class="preview-btn" type="button">Back to A</button>
+          </div>
+        </div>
+      </aside>
 
       <!-- Compact corner visual help card (out of center view, hidden in Performance Mode) -->
       <aside class="help-panel hidden" id="helpPanel" aria-label="Mode tip">
@@ -315,6 +364,22 @@
           <span class="debug-label">Pull Step</span>
           <strong id="pullStepValue">—</strong>
         </div>
+        <div class="debug-item">
+          <span class="debug-label">FPS</span>
+          <strong id="fpsValue">—</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Track ms</span>
+          <strong id="trackMsValue">—</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Skipped</span>
+          <strong id="skippedFramesValue">0</strong>
+        </div>
+        <div class="debug-item">
+          <span class="debug-label">Pluck→Audio</span>
+          <strong id="audioDelayValue">—</strong>
+        </div>
         <div class="debug-item debug-message">
           <span class="debug-label">Status</span>
           <strong id="messageValue">Ready</strong>
@@ -368,6 +433,7 @@
               <button id="editBankBBtn" class="pill-btn flex-1" type="button" aria-pressed="false">Bank B (6)</button>
             </div>
             <div class="jam-list" id="jamChordList"></div>
+            <button id="openSoundFromDrawerBtn" class="pill-btn drawer-sound-btn" type="button">Choose a sound preset…</button>
             <p class="drawer-micro-note">Both banks and string order save locally on this device.</p>
           </section>
 

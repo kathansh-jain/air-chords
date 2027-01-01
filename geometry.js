@@ -92,6 +92,8 @@ export const RELEASE_LOCK_GRACE_MS = 160;
 export const MIN_CROSSING_MOVE_PX = 1.5;
 export const ENDPOINT_GRAB_RADIUS_PX = 36;
 export const ENDPOINT_GRAB_RADIUS_TOUCH_PX = 44;
+export const ERASE_HIT_RADIUS_PX = 22;
+export const ERASE_HIT_RADIUS_TOUCH_PX = 30;
 
 const EPSILON = 1e-9;
 
@@ -147,22 +149,27 @@ export function getCoverTransform(stageWidth, stageHeight, videoSize = null) {
   };
 }
 
+export function landmarkToCanvasWithTransform(
+  landmark,
+  transform,
+  width,
+  mirror = true
+) {
+  const rawX = transform.offsetX + landmark.x * transform.renderWidth;
+  const y = transform.offsetY + landmark.y * transform.renderHeight;
+  return {
+    x: mirror ? width - rawX : rawX,
+    y,
+  };
+}
+
 /**
  * Converts a normalized MediaPipe landmark (0..1) into canvas pixel coordinates,
  * accounting for both `object-fit: cover` cropping and horizontal mirroring.
  */
 export function landmarkToCanvas(landmark, width, height, mirror = true, videoSize = null) {
-  const { renderWidth, renderHeight, offsetX, offsetY } = getCoverTransform(
-    width,
-    height,
-    videoSize
-  );
-  const rawX = offsetX + landmark.x * renderWidth;
-  const y = offsetY + landmark.y * renderHeight;
-  return {
-    x: mirror ? width - rawX : rawX,
-    y,
-  };
+  const transform = getCoverTransform(width, height, videoSize);
+  return landmarkToCanvasWithTransform(landmark, transform, width, mirror);
 }
 
 /**
@@ -265,6 +272,108 @@ export function findNearestEndpoint({
   }
 
   return best;
+}
+
+/**
+ * Finds the single closest string segment to `point` within `maxDistPx`.
+ * When strings overlap with near-identical distance, breaks ties in favor
+ * of the topmost layer (highest array index).
+ */
+export function findNearestStringForErase({
+  point,
+  strings,
+  width,
+  height,
+  videoSize = null,
+  maxDistPx = ERASE_HIT_RADIUS_PX,
+}) {
+  if (!point || !strings || strings.length === 0) return null;
+
+  let best = null;
+  let bestDist = maxDistPx;
+  let bestIndex = -1;
+
+  for (let i = 0; i < strings.length; i++) {
+    const str = strings[i];
+    const px = resolveStringPixels(str, width, height, videoSize);
+    const dx = px.end.x - px.start.x;
+    const dy = px.end.y - px.start.y;
+    const lenSq = dx * dx + dy * dy;
+    let d;
+    if (lenSq <= EPSILON) {
+      d = distance(point, px.start);
+    } else {
+      const t = Math.min(1, Math.max(0, ((point.x - px.start.x) * dx + (point.y - px.start.y) * dy) / lenSq));
+      d = distance(point, { x: px.start.x + t * dx, y: px.start.y + t * dy });
+    }
+
+    if (d <= maxDistPx) {
+      const isCloser = d < bestDist - 0.5;
+      const isTopTie = Math.abs(d - bestDist) <= 0.5 && i > bestIndex;
+      if (best === null || isCloser || isTopTie) {
+        best = { string: str, index: i, dist: d };
+        bestDist = d;
+        bestIndex = i;
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Records a newly drawn ribbon on the LIFO undo stack.
+ */
+export function recordDrawAction(undoStack, stringId) {
+  if (!Array.isArray(undoStack)) return;
+  undoStack.push({ type: "draw", stringId });
+}
+
+/**
+ * Removes exactly one string by `stringId`, preserving its layer index and
+ * full snapshot on `undoStack` so Undo restores it identically.
+ */
+export function eraseStringAt(strings, undoStack, stringId) {
+  if (!Array.isArray(strings)) return null;
+  const index = strings.findIndex((s) => s.id === stringId);
+  if (index === -1) return null;
+  const [removed] = strings.splice(index, 1);
+  if (Array.isArray(undoStack)) {
+    undoStack.push({ type: "erase", index, string: removed });
+  }
+  return { index, string: removed };
+}
+
+/**
+ * Undoes the latest Free Chords / Free Notes action (LIFO):
+ *  - Undoing an erase restores that exact string at its original layer index.
+ *  - Undoing a draw removes that drawn string.
+ * Falls back to `pop()` only if `undoStack` is empty.
+ */
+export function undoFreeDrawAction(strings, undoStack) {
+  if (!Array.isArray(strings)) return null;
+
+  if (Array.isArray(undoStack)) {
+    while (undoStack.length > 0) {
+      const entry = undoStack.pop();
+      if (entry.type === "erase" && entry.string) {
+        const insertIdx = Math.min(strings.length, Math.max(0, entry.index));
+        strings.splice(insertIdx, 0, entry.string);
+        return { type: "restored", index: insertIdx, string: entry.string };
+      }
+      if (entry.type === "draw") {
+        const idx = strings.findIndex((s) => s.id === entry.stringId);
+        if (idx !== -1) {
+          const [removed] = strings.splice(idx, 1);
+          return { type: "removed", index: idx, string: removed };
+        }
+      }
+    }
+  }
+
+  if (strings.length === 0) return null;
+  const removed = strings.pop();
+  return { type: "removed", index: strings.length, string: removed };
 }
 
 /**
